@@ -1,5 +1,6 @@
 (defsystem "second-climacs-syntax-common-lisp"
   :depends-on ("incrementalist"
+               "text.editor-buffer"
                "second-climacs-base"
                ; "second-climacs-syntax-common-lisp-indentation"
                "concrete-syntax-tree"

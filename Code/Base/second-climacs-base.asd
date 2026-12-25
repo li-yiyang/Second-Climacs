@@ -1,5 +1,5 @@
 (defsystem "second-climacs-base"
-  :depends-on ("cluffer"
+  :depends-on ("text.editor-buffer"
 
                "text.editing")
   :serial t

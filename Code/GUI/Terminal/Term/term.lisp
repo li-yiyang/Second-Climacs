@@ -386,7 +386,7 @@ Parameter:
   (declare (type character ch))
   #-(or sbcl miser)
   (return-from character-width 1)
-  (when (< ch #\Rubout) ;; (< (char-code ch) 127)
+  (when (char< ch #\Rubout) ;; (< (char-code ch) 127)
     (return-from character-width 1))
   #+sbcl
   (cond ((member (sb-unicode:general-category ch) '(:mn :me :cf)) 0)

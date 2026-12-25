@@ -3,6 +3,7 @@
    #:common-lisp)
 
   (:local-nicknames
+   (#:b           #:text.editor-buffer)
    (#:edit        #:text.editing)
    (#:edit.search #:text.editing.search))
 

@@ -35,8 +35,8 @@
          (end-column   (ip:end-column last))
          (words        (collect-words wads)))
     (edit:move-cursor-to-line cursor start-line start-column)
-    (edit:with-temporary-cursor (end-cursor buffer :line     end-line
-                                                   :position end-column)
+    (edit:with-temporary-cursor (end-cursor buffer :line  end-line
+                                                   :index end-column)
       (apply #'edit:fill-words cursor end-cursor words args))))
 
 ;;; Semicolon comments
@@ -166,8 +166,8 @@
   ;; TODO find a more general solution
   (ip:update analyzer)
   (let* ((cache         (ip:cache analyzer))
-         (cursor-line   (cluffer:line-number cursor))
-         (cursor-column (cluffer:cursor-position cursor))
+         (cursor-line   (b:line-number cursor))
+         (cursor-column (b:index cursor))
          (current       (cdr (first (ip:find-wads-containing-position
                                      cache cursor-line cursor-column
                                      :start-relation '<= :end-relation '<=))))
@@ -205,7 +205,7 @@
                     (not (= cursor-line
                             (ip:absolute-start-line next))))))
       (error 'not-in-paragraph-context))
-    (let ((buffer (cluffer:buffer cursor)))
+    (let ((buffer (b:buffer cursor)))
       (cond ((block-comment-wad-p current)
              (fill-block-comment current buffer cursor))
             ((string-wad-p current)

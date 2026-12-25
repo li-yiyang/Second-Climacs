@@ -31,28 +31,18 @@ jobs:
 
       - name: dependencies-in-local-projects
         run: |
-          cd "${HOME}/quicklisp/local-projects"                                       \
-            && git clone -b master https://github.com/robert-strandh/cluffer          \
-            && git clone -b master https://github.com/s-expressionists/eclector       \
-            && git clone -b main   https://github.com/s-expressionists/spell          \
-            && git clone -b main   https://github.com/s-expressionists/incrementalist \
-            && git clone -b main   https://github.com/scymtym/text.editing
+          cd "${HOME}/quicklisp/local-projects"                                        \
+            && git clone -b main   https://codeberg.org/scymtym/text.editor-buffer.git \
+            && git clone -b main   https://codeberg.org/scymtym/text.editing.git       \
+            && git clone -b master https://github.com/s-expressionists/eclector        \
+            && git clone -b main   https://github.com/s-expressionists/spell           \
+            && git clone -b main   https://github.com/s-expressionists/incrementalist
 
-      - name: build-binary
+      - name: verify-systems
         run: |
-          sbcl --noinform --disable-debugger                                                                                           \
-            --load "${HOME}/quicklisp/setup.lisp"                                                                                      \
-            --eval '(asdf:initialize-source-registry (quote (:source-registry (:tree "'"$(pwd)"'") :ignore-inherited-configuration)))' \
-            --eval '(ql:quickload "second-climacs-clim")'                                                                              \
-            --eval '(asdf:make "second-climacs-clim")'
-
-      - name: gather-artifacts
-        run: |
-          mkdir -p artifacts
-          mv -v Code/GUI/McCLIM-ESA/second-climacs artifacts/
-
-      - name: upload-artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: second-climacs
-          path: artifacts
+          sbcl --noinform --disable-debugger \
+            --load "${HOME}/quicklisp/setup.lisp" \
+            --eval '(ql:register-local-projects)' \
+            --eval '(asdf:initialize-source-registry (quote (:source-registry (:tree "'"$(pwd)"'") :inherit-configuration)))' \
+            --eval '(ql:quickload (list "second-climacs-base" "second-climacs-syntax-fundamental" "second-climacs-syntax-common-lisp" "second-climacs-term" "second-climacs-command"))' \
+            --eval '(uiop:quit 0)'

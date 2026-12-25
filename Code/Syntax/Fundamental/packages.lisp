@@ -3,6 +3,7 @@
    #:common-lisp)
 
   (:local-nicknames
+   (#:b    #:text.editor-buffer)
    (#:base #:second-climacs-base))
 
   (:shadow

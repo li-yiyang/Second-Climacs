@@ -1,7 +1,7 @@
 (defsystem "second-climacs-term"
   :description "A terminal frontend for Second Climacs."
   :depends-on ("second-climacs-base"
-               "cluffer"
+               "text.editor-buffer"
                #+(and sbcl unix) "sb-posix"
                #+miser "miser-term")
   :serial t

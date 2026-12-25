@@ -6,17 +6,17 @@
   "Projection of one source line.
 
 Slot Values:
-+ SOURCE: zero-based Cluffer line number;
++ SOURCE: zero-based source line number;
 + KIND: :TEXT for text content or :IMAGE for a placeholder projection;
 + CONTENT: projected text or image description;
 + HEIGHT: positive number of physical rows in the full projection;
-+ ITEMS: read-only Cluffer item vector used as a cache key, or NIL;
++ CACHE-KEY: content string used as a projection cache key, or NIL;
 + ASCII-P: true when CONTENT contains only printable ASCII."
   (source 0 :type (integer 0 *))
   (kind :text :type (member :text :image))
   (content "" :type string)
   (height 1 :type (integer 1 *))
-  (items nil :type (or null vector))
+  (cache-key nil :type (or null string))
   (ascii-p nil :type boolean))
 
 (defstruct physical-line
@@ -45,11 +45,11 @@ A view may return an :IMAGE line with a label and a positive placeholder height.
 (defvar *previous-projections* nil)
 
 (defun previous-projections (rows)
-  (let ((table (make-hash-table :test #'eq)))
+  (let ((table (make-hash-table :test #'equal)))
     (loop :for row :in rows
           :for line = (physical-line-logical-line row)
-          :for items = (logical-line-items line)
-          :when items :do (setf (gethash items table) line))
+          :for key = (logical-line-cache-key line)
+          :when key :do (setf (gethash key table) line))
     table))
 
 (defmethod project-line ((view terminal-view) number cols)
@@ -57,13 +57,12 @@ A view may return an :IMAGE line with a label and a positive placeholder height.
            (type (integer 0 *) number))
   (let* ((point (edit:point (core:site view)))
          (line  (c:find-line (c:buffer point) number))
-         (items (c:items line))
-         ;; Cluffer standard lines replace the read-only full vector on edit,
-         ;; split and join. Do not assume this for other lines or custom views.
+         (text  (coerce (c:items line) 'string))
+         ;; Cache projections by content so changes to the line replace the
+         ;; entry and source renumbering can still reuse an unchanged line.
          (key   (when (and *previous-projections*
-                           (eq (class-of view) (find-class 'terminal-view))
-                           (eq (class-of line) (find-class 'cluffer-standard-line:closed-line)))
-                  items))
+                           (eq (class-of view) (find-class 'terminal-view)))
+                  text))
          (old   (and key (gethash key *previous-projections*))))
     (cond (old
            ;; A split or join above this line can change its source number.
@@ -71,10 +70,9 @@ A view may return an :IMAGE line with a label and a positive placeholder height.
              (setf (logical-line-source result) number)
              result))
           (t
-           (let ((text (coerce items 'string)))
-             (make-logical-line :source number :content text :items key
-                                :ascii-p (and key (every (lambda (ch) (<= 32 (char-code ch) 126))
-                                                         text))))))))
+           (make-logical-line :source number :content text :cache-key key
+                              :ascii-p (every (lambda (ch) (<= 32 (char-code ch) 126))
+                                              text))))))
 
 (defconstant +tab-width+ 4)
 
@@ -149,7 +147,7 @@ A view may return an :IMAGE line with a label and a positive placeholder height.
                              (list (list 0 y (subseq content left end) :normal)))))
                         (t (text-spans terminal text left cols y :normal map 0)))))
     (make-physical-line :logical-line line :subrow subrow :y y :spans spans :source-map map
-                        :text-snapshot (cond ((logical-line-items line) text)
+                        :text-snapshot (cond ((logical-line-cache-key line) text)
                                              ((eq (logical-line-kind line) :text) (copy-seq text))))))
 
 (defun offset-row (project count top delta &optional (clamp t))

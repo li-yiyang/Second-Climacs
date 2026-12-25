@@ -90,6 +90,6 @@
         (:eof :exit)
         (:resize :redraw)
         (:key (handle-key frame (second event))))
-    ((or c:cluffer-error edit:editing-condition core:climacs-error) (condition)
+    ((or c:editor-buffer-error edit:editing-condition core:climacs-error) (condition)
       (setf (frame-message frame) (princ-to-string condition))
       :redraw)))

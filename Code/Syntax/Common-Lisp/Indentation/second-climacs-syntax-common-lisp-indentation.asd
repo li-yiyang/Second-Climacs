@@ -1,5 +1,6 @@
 (defsystem "second-climacs-syntax-common-lisp-indentation"
-  :depends-on ("second-climacs-syntax-common-lisp")
+  :depends-on ("text.editor-buffer"
+               "second-climacs-syntax-common-lisp")
   :serial t
   :components ((:file "indentation-unit")
                (:file "indentation-support")

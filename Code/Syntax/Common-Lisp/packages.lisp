@@ -6,6 +6,7 @@
    #:package-name #:symbol-name)
 
   (:local-nicknames
+   (#:b        #:text.editor-buffer)
    (#:edit     #:text.editing)
    (#:edit.exp #:text.editing.expression)
    (#:ip       #:incrementalist)
