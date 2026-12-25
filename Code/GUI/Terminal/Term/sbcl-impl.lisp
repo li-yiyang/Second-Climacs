@@ -63,7 +63,8 @@
 (defmethod call-with-native-driver ((backend (eql :native)) function)
   (unless +tiocgwinsz+
     (error "Unsupported terminal ioctl ABI on ~A." (software-type)))
-  (unless (and (eql 1 (sb-unix:unix-isatty 0)) (eql 1 (sb-unix:unix-isatty 1)))
+  (unless (and (eql 1 (sb-unix:unix-isatty 0))
+               (eql 1 (sb-unix:unix-isatty 1)))
     (error "Standard input and output must both be terminals."))
   (let ((saved (sb-posix:tcgetattr 0))
         (raw   (sbcl-raw-termios)))
