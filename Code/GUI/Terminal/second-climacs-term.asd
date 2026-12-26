@@ -24,12 +24,24 @@
      (:file "prompts")
      (:file "redisplay")
      (:file "commands")
+     (:file "modes")
      (:file "interaction")
      (:file "editing")
-     (:file "files")))
+     (:file "files")
+     (:file "discovery")
+     (:file "minibuffer")
+     (:file "results")
+     (:file "result-commands")
+     (:file "mode-commands")
+     (:file "help-commands")))
    (:file "gui")))
 
 (defsystem "second-climacs-term"
   :description "Terminal editor with incremental Common Lisp mode."
   :depends-on ("second-climacs-term/core" "second-climacs-syntax-common-lisp")
-  :components ((:file "Base/syntax")))
+  :serial t
+  :components ((:file "Base/syntax")
+               (:file "Base/lisp-tools")
+               (:file "Base/lisp-commands")
+               (:file "Base/project")
+               (:file "Base/project-commands")))

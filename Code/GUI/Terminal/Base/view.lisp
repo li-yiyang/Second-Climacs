@@ -4,6 +4,7 @@
 
 (defclass terminal-view (core:view)
   ((%decorations :initarg :decorations :initform nil)
+   (%minor-modes :initform nil :accessor view-minor-modes)
    (%command-table :initform nil :accessor %view-command-table)
    (%filepath :initform nil :accessor view-filepath)
    ;; Content fingerprint of the file at load/save; NIL means the file was absent.
@@ -11,6 +12,15 @@
    (%buffer-name :initform nil :accessor view-buffer-name)
    (%clean-time :initform 0 :accessor view-clean-time)
    (%saved-viewport :initform nil :accessor view-saved-viewport)))
+
+(defclass result-view (terminal-view)
+  ((resume :initform nil :accessor result-resume)
+   (rows :initarg :rows :reader result-rows)
+   (origin :initarg :origin :reader result-origin)
+   (producer :initarg :producer :reader result-producer)
+   (visit :initarg :visit :reader result-visitor)))
+
+(defmethod core:view-name ((view result-view)) "Results · read-only")
 
 (defun view-display-name (view)
   (if (view-filepath view)
@@ -54,6 +64,13 @@
 (defmethod core:view-name ((view terminal-view))
   "Fundamental")
 
+(defgeneric major-mode (view)
+  (:method ((view terminal-view)) :fundamental))
+
+(defun view-modes (view)
+  "Major mode followed by enabled minor modes, highest priority first."
+  (cons (major-mode view) (view-minor-modes view)))
+
 (defmethod core:update-view-from-analyzer ((view terminal-view)
                                            (buffer core:standard-buffer))
   ;; The null analyzer forwards to the buffer. Plain text needs no view cache.
@@ -62,8 +79,14 @@
 (defclass frame (core:application)
   ((%terminal   :initarg :terminal :reader frame-terminal)
    (%window     :reader current-window)
+   (%prefix-keys :initform nil :accessor frame-prefix-keys)
    (%prefix     :initform () :type (or null hash-table) :accessor frame-prefix)
    (%prompt     :initform nil :type (or null string))
+   (%lisp-report :initform nil :accessor frame-lisp-report)
+   (%navigation :initform nil :accessor frame-navigation)
+   (%project :initform nil :accessor frame-project)
+   (%prompt-history :initform (make-hash-table :test #'equal) :reader frame-prompt-history)
+   (%completion-menu :initform nil :accessor frame-completion-menu)
    (%prompt-state :initform nil :accessor frame-prompt-state)
    (%prompt-cursor :initform nil :type (or null (integer 0 *)) :accessor frame-prompt-cursor)
    (%key-handler :initform nil :type (or null function) :accessor frame-key-handler)
@@ -73,7 +96,8 @@
   (slot-value frame '%prompt))
 
 (defun (setf frame-prompt) (value frame)
-  (setf (frame-prompt-state frame) nil
+  (setf (frame-completion-menu frame) nil
+        (frame-prompt-state frame) nil
         (frame-prompt-cursor frame) nil
         (slot-value frame '%prompt) value))
 

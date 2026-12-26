@@ -379,9 +379,63 @@ time so every line is reported in order without per-line line-number lookups."
       (setf (frame-message frame) (format nil "Find file: ~A" condition))
       :redraw)))
 
+(defun path-entry-name (pathname directory-p)
+  (if directory-p
+      (let ((component (car (last (pathname-directory pathname)))))
+        (and (stringp component)
+             (concatenate 'string component "/")))
+      (file-namestring pathname)))
+
+(defmethod prompt-completions ((kind (eql :path)) input cursor)
+  (let* ((prefix (subseq (string input) 0 cursor)))
+    (handler-case
+        (cond
+          ((zerop (length prefix))
+           (let* ((directory (uiop:getcwd))
+                  (names (append (mapcar #'file-namestring
+                                         (uiop:directory-files directory))
+                                 (mapcar (lambda (path)
+                                           (path-entry-name path t))
+                                         (uiop:subdirectories directory)))))
+             (sort (remove nil names) #'string<)))
+          ((string= prefix "~")
+           (list "~/"))
+          (t
+           (let* ((slash (position #\/ prefix :from-end t))
+                  (display-dir (if slash
+                                   (subseq prefix 0 (1+ slash))
+                                   ""))
+                  (name-prefix (if slash
+                                   (subseq prefix (1+ slash))
+                                   prefix))
+                  (directory (if (zerop (length display-dir))
+                                 (uiop:getcwd)
+                                 (merge-pathnames
+                                  (uiop:ensure-directory-pathname
+                                   (expand-home-prefix display-dir))
+                                  (uiop:getcwd))))
+                  (entries
+                    (append
+                     (mapcar (lambda (path)
+                               (let ((name (path-entry-name path nil)))
+                                 (and name
+                                      (string-prefix-p name-prefix name)
+                                      (concatenate 'string display-dir name))))
+                             (uiop:directory-files directory))
+                     (mapcar (lambda (path)
+                               (let ((name (path-entry-name path t)))
+                                 (and name
+                                      (string-prefix-p name-prefix name)
+                                      (concatenate 'string display-dir name))))
+                             (uiop:subdirectories directory)))))
+             (sort (remove nil entries) #'string<))))
+      (error () nil))))
+
 (defun prompt-find-file (frame)
   (prompt-string frame "Find file: "
-                 (lambda (input) (find-file frame input))))
+                 (lambda (input) (find-file frame input))
+                 nil
+                 :completion :path))
 
 (defun insert-file (frame path-input)
   "Insert PATH-INPUT's contents at point and mark the current buffer modified."
@@ -403,7 +457,9 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun prompt-insert-file (frame)
   (prompt-string frame "Insert file: "
-                 (lambda (input) (insert-file frame input))))
+                 (lambda (input) (insert-file frame input))
+                 nil
+                 :completion :path))
 
 (defun directory-target-p (pathname)
   (or (directory-pathname-p pathname)
@@ -473,6 +529,9 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun save-buffer (frame &optional path-input)
   "Save the current buffer, prompting for a pathname when it has none."
+  (when (typep (current-view frame) 'result-view)
+    (setf (frame-message frame) "Results are read-only")
+    (return-from save-buffer :redraw))
   (let* ((view (current-view frame)) (path (view-filepath view)))
     (cond (path-input (save-buffer-as frame path-input))
           (path (save-view-checked frame view path))
@@ -480,6 +539,9 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun save-buffer-as (frame path-input)
   "Save the current buffer to PATH-INPUT, confirming an existing target."
+  (when (typep (current-view frame) 'result-view)
+    (setf (frame-message frame) "Results are read-only")
+    (return-from save-buffer-as :redraw))
   (handler-case
       (let ((view (current-view frame))
             (pathname (resolve-file-pathname path-input)))
@@ -494,7 +556,9 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun prompt-save-buffer-as (frame)
   (prompt-string frame "Write file: "
-                 (lambda (input) (save-buffer-as frame input))))
+                 (lambda (input) (save-buffer-as frame input))
+                 nil
+                 :completion :path))
 
 ;;; New, switch and kill buffer
 
@@ -533,7 +597,7 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun prompt-switch-buffer (frame)
   (prompt-string frame "Switch to buffer: "
-                 (lambda (input) (switch-buffer frame input))))
+                 (lambda (input) (switch-buffer frame input)) nil :completion (buffer-name-provider frame)))
 
 (defun kill-buffer-view (frame view)
   "Remove VIEW from FRAME after arranging another visible view when needed."
@@ -580,7 +644,7 @@ time so every line is reported in order without per-line line-number lookups."
 
 (defun prompt-kill-buffer (frame)
   (prompt-string frame "Kill buffer: "
-                 (lambda (input) (kill-buffer frame input))))
+                 (lambda (input) (kill-buffer frame input)) nil :completion (buffer-name-provider frame)))
 
 ;;; Exit confirmation for all modified buffers
 
@@ -640,18 +704,42 @@ time so every line is reported in order without per-line line-number lookups."
 
 ;;; Registered commands and key bindings
 
-(register-command "find-file" #'prompt-find-file)
-(register-command "save-buffer" #'save-buffer)
-(register-command "save-buffer-as" #'prompt-save-buffer-as)
-(register-command "insert-file" #'prompt-insert-file)
-(register-command "new-buffer" #'new-buffer)
-(register-command "switch-buffer" #'prompt-switch-buffer)
-(register-command "kill-buffer" #'prompt-kill-buffer)
+(register-command "find-file" #'prompt-find-file nil
+                  :category :files
+                  :mutation-policy :workspace
+                  :completion :path
+                  :summary "Visit or create a file in a buffer")
+(register-command "save-buffer" #'save-buffer nil
+                  :category :files
+                  :mutation-policy :file
+                  :summary "Save the current buffer to its file")
+(register-command "save-buffer-as" #'prompt-save-buffer-as nil
+                  :category :files
+                  :mutation-policy :file
+                  :completion :path
+                  :summary "Save the current buffer under a new file name")
+(register-command "insert-file" #'prompt-insert-file nil
+                  :category :files
+                  :mutation-policy :buffer
+                  :completion :path
+                  :summary "Insert a file's contents into the current buffer")
+(register-command "new-buffer" #'new-buffer nil
+                  :category :files
+                  :mutation-policy :workspace
+                  :summary "Create and switch to an empty buffer")
+(register-command "switch-buffer" #'prompt-switch-buffer nil
+                  :category :files
+                  :mutation-policy :workspace
+                  :summary "Switch the current window to another buffer")
+(register-command "kill-buffer" #'prompt-kill-buffer nil
+                  :category :files
+                  :mutation-policy :workspace
+                  :summary "Kill a buffer")
 
-(bind-key *global-table* '((:control #\x) (:control #\f)) 'prompt-find-file)
-(bind-key *global-table* '((:control #\x) (:control #\s)) 'save-buffer)
-(bind-key *global-table* '((:control #\x) (:control #\w)) 'prompt-save-buffer-as)
-(bind-key *global-table* '((:control #\x) #\i) 'prompt-insert-file)
-(bind-key *global-table* '((:control #\x) (:control #\n)) 'new-buffer)
-(bind-key *global-table* '((:control #\x) #\b) 'prompt-switch-buffer)
-(bind-key *global-table* '((:control #\x) #\k) 'prompt-kill-buffer)
+(bind-key *global-table* '((:control #\x) (:control #\f)) "find-file")
+(bind-key *global-table* '((:control #\x) (:control #\s)) "save-buffer")
+(bind-key *global-table* '((:control #\x) (:control #\w)) "save-buffer-as")
+(bind-key *global-table* '((:control #\x) #\i) "insert-file")
+(bind-key *global-table* '((:control #\x) (:control #\n)) "new-buffer")
+(bind-key *global-table* '((:control #\x) #\b) "switch-buffer")
+(bind-key *global-table* '((:control #\x) #\k) "kill-buffer")

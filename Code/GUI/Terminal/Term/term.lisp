@@ -398,7 +398,10 @@ Slot Values:
 + PARAMETERS: accumulated CSI/SS3 parameter characters;
 + REMAINING: number of UTF-8 continuation bytes still expected, 0 to 3;
 + CODE: accumulated UTF-8 code point bits, or NIL when not decoding;
-+ MINIMUM: smallest valid code point for the active UTF-8 sequence, or NIL."
++ MINIMUM: smallest valid code point for the active UTF-8 sequence, or NIL;
++ PASTE-P: true while collecting a bracketed paste payload;
++ PASTE-BYTES: reversed octets collected for the active paste;
++ PASTE-MATCH: number of bytes matching the current paste end marker prefix."
   (buffer     (make-array 256 :element-type '(unsigned-byte 8))
    :type      (simple-array (unsigned-byte 8) (*)))
   (events     ()
@@ -418,7 +421,13 @@ Slot Values:
   (code       nil
    :type      (or null (integer 0 #x1fffff)))
   (minimum    nil
-   :type      (or null (integer 0 #x10000))))
+   :type      (or null (integer 0 #x10000)))
+  (paste-p    nil
+   :type      boolean)
+  (paste-bytes ()
+   :type      list)
+  (paste-match 0
+   :type      (integer 0 6)))
 
 (defstruct terminal
   "Representation of a terminal session.
@@ -514,8 +523,10 @@ Parameter:
                +enable-wrap+
                +clear-screen+
                +clear-line+))
-(defparameter +enter-screen+  (controls "[?1049h" "[?25l"))
-(defparameter +leave-screen+  (controls "[0m" "[?7h" "[?1049l" "[?25h"))
+(defparameter +enter-screen+  (controls "[?1049h" "[?25l" "[?2004h"
+                                              "[?1000h" "[?1006h"))
+(defparameter +leave-screen+  (controls "[0m" "[?7h" "[?1006l" "[?1000l"
+                                              "[?2004l" "[?1049l" "[?25h"))
 (defparameter +paint-prefix+  (controls "[?25l" "[?7l" "[0m"))
 (defparameter +reset-style+   (controls "[0m"))
 (defparameter +hide-cursor+   (controls "[?25l"))
@@ -560,38 +571,111 @@ Parameter:
            (list :control (char-downcase (code-char (+ 64 byte))))
            (code-char byte)))))
 
+(defun split-parameters (parameters)
+  (declare (type string parameters))
+  (when (plusp (length parameters))
+    (let ((result ())
+          (start 0))
+      (loop :for index :from 0 :to (length parameters)
+            :when (or (= index (length parameters))
+                      (char= (char parameters index) #\;))
+              :do (push (subseq parameters start index) result)
+                  (setf start (1+ index)))
+      (nreverse result))))
+
+(defun parse-decimal-parameter (string)
+  (when (and (stringp string) (plusp (length string)))
+    (let ((value 0))
+      (loop :for character :across string
+            :for digit = (digit-char-p character 10)
+            :do (unless digit (return-from parse-decimal-parameter nil))
+                (setf value (+ (* value 10) digit)))
+      value)))
+
+(defun decrement-modifiers (number)
+  (when (and (integerp number) (>= number 2))
+    (let ((bits (1- number)))
+      (append (when (logbitp 0 bits) '(:shift))
+              (when (logbitp 1 bits) '(:meta))
+              (when (logbitp 2 bits) '(:control))))))
+
+(defun modifier-key (key modifiers)
+  (if modifiers
+      (list (first modifiers) (modifier-key key (rest modifiers)))
+      key))
+
+(defun function-key-for-final (final)
+  (case final
+    (#\P :f1)
+    (#\Q :f2)
+    (#\R :f3)
+    (#\S :f4)))
+
+(defun tilde-key (number)
+  (case number
+    ((1 7) :home)
+    (2     :insert)
+    (3     :delete)
+    ((4 8) :end)
+    (5     :page-up)
+    (6     :page-down)
+    (11    :f1)
+    (12    :f2)
+    (13    :f3)
+    (14    :f4)
+    (15    :f5)
+    (17    :f6)
+    (18    :f7)
+    (19    :f8)
+    (20    :f9)
+    (21    :f10)
+    (23    :f11)
+    (24    :f12)))
+
 (defun sequence-key (prefix parameters final)
   (declare (type (or null keyword) prefix)
            (type string parameters)
            (type character final))
-  (let ((key (case final
-               (#\A :up)
-               (#\B :down)
-               (#\C :right)
-               (#\D :left)
-               (#\H :home)
-               (#\F :end))))
-    (cond ((equal parameters "") key)
-          ((eq prefix :ss3)      nil)
-          ((char= final #\~)
-           ;; One-digit CSI ~ parameter
-           (and (= (length parameters) 1)
-                (case (aref parameters 0)
-                  (#\1       :home)
-                  (#\3       :delete)
-                  ((#\4 #\8) :end)
-                  (#\7       :home)
-                  (#\5       :page-up)
-                  (#\6       :page-down))))
-          ((and key
-                ;; "1;2"/"1;3"/"1;5" => (:shift/:meta/:control key)
-                (= (length parameters) 3)
-                (char= (aref parameters 0) #\1)
-                (char= (aref parameters 1) #\;)
-                (case (aref parameters 2)
-                  (#\2 (list :shift   key))
-                  (#\3 (list :meta    key))
-                  (#\5 (list :control key))))))))
+  (let* ((parts (split-parameters parameters))
+         (numbers (mapcar #'parse-decimal-parameter parts))
+         (first-number (first numbers))
+         (modifier-number (and (= (length numbers) 2) (second numbers)))
+         (modifiers (decrement-modifiers modifier-number)))
+    (cond
+      ((member final '(#\A #\B #\C #\D #\H #\F))
+       (let ((key (case final
+                    (#\A :up)
+                    (#\B :down)
+                    (#\C :right)
+                    (#\D :left)
+                    (#\H :home)
+                    (#\F :end))))
+         (cond ((string= parameters "") key)
+               ((eq prefix :ss3) nil)
+               ((and (= (length numbers) 2)
+                     (eql first-number 1)
+                     modifiers)
+                (modifier-key key modifiers))
+               (t nil))))
+      ((and (char= final #\~) (integerp first-number))
+       (let ((key (tilde-key first-number)))
+         (cond ((null key) nil)
+               ((= (length numbers) 1) key)
+               ((and (= (length numbers) 2) modifiers)
+                (modifier-key key modifiers))
+               (t nil))))
+      ((function-key-for-final final)
+       (let* ((key (function-key-for-final final))
+              (modifiers (if (string= parameters "")
+                             nil
+                             (and (= (length numbers) 2)
+                                  (eql first-number 1)
+                                  (decrement-modifiers modifier-number)))))
+         (cond ((string= parameters "") key)
+               ((eq prefix :ss3) nil)
+               (modifiers (modifier-key key modifiers))
+               (t nil))))
+      (t nil))))
 
 (defun finish-key (input key)
   (declare (type input input))
@@ -603,17 +687,159 @@ Parameter:
   (setf (input-prefix     input) nil
         (input-deadline   input) nil
         (input-parameters input) ""
-        (input-remaining  input) 0))
+        (input-remaining  input) 0
+        (input-code       input) nil
+        (input-minimum    input) nil))
+
+(defparameter +paste-end-bytes+ #(27 91 50 48 49 126))
+
+(defun utf8-octets-to-string (octets)
+  (let ((output (make-string-output-stream))
+        (bytes (coerce octets '(simple-array (unsigned-byte 8) (*))))
+        (total (length octets)))
+    (flet ((emit (character) (write-char character output)))
+      (loop :with index = 0
+            :while (< index total)
+            :for byte = (aref bytes index)
+            :do (cond
+                  ((< byte 128)
+                   (emit (code-char byte))
+                   (incf index))
+                  ((<= #xc2 byte #xf4)
+                   (let* ((count (cond ((< byte #xe0) 1)
+                                       ((< byte #xf0) 2)
+                                       (t             3)))
+                           (minimum (aref #(0 #x80 #x800 #x10000) count)))
+                     (if (and (< (+ index count) total)
+                              (loop :for offset :from 1 :to count
+                                    :always (<= #x80 (aref bytes (+ index offset)) #xbf)))
+                         (let ((code (ldb (byte (- 6 count) 0) byte)))
+                           (loop :for offset :from 1 :to count
+                                 :do (setf code
+                                           (+ (ash code 6)
+                                              (logand (aref bytes (+ index offset)) #x3f))))
+                           (emit (or (and (<= minimum code #x10ffff)
+                                          (not (<= #xd800 code #xdfff))
+                                          (code-char code))
+                                     (code-char #xfffd)))
+                           (incf index (1+ count)))
+                         (progn
+                           (emit (code-char #xfffd))
+                           (incf index)))))
+                  (t
+                   (emit (code-char #xfffd))
+                   (incf index)))))
+    (get-output-stream-string output)))
+
+(defun flush-paste-prefix (input)
+  (declare (type input input))
+  (loop :for index :below (input-paste-match input)
+        :do (push (aref +paste-end-bytes+ index)
+                  (input-paste-bytes input)))
+  (setf (input-paste-match input) 0))
+
+(defun finish-paste (input)
+  (declare (type input input))
+  (flush-paste-prefix input)
+  (let ((text (utf8-octets-to-string (nreverse (input-paste-bytes input)))))
+    (setf (input-paste-p input)   nil
+          (input-paste-bytes input) ()
+          (input-paste-match input) 0)
+    (push (list :paste text) (input-events input))))
+
+(defun begin-paste (input)
+  (declare (type input input))
+  (setf (input-paste-p input)     t
+        (input-paste-bytes input) ()
+        (input-paste-match input) 0))
+
+(defun decode-paste-byte (input byte)
+  (declare (type input input)
+           (type (unsigned-byte 8) byte))
+  (let* ((match  (input-paste-match input))
+         (expected (aref +paste-end-bytes+ match)))
+    (cond
+      ((= byte expected)
+       (let ((next (1+ match)))
+         (if (= next (length +paste-end-bytes+))
+             (progn
+               (setf (input-paste-match input) 0)
+               (finish-paste input))
+             (setf (input-paste-match input) next))))
+      (t
+       (flush-paste-prefix input)
+       (if (= byte (aref +paste-end-bytes+ 0))
+           (setf (input-paste-match input) 1)
+           (push byte (input-paste-bytes input)))))))
+
+(defun decode-mouse-sequence (input parameters final)
+  (declare (type input input)
+           (type string parameters)
+           (type character final))
+  (when (and (plusp (length parameters))
+             (char= (char parameters 0) #\<))
+    (let* ((parts (split-parameters (subseq parameters 1)))
+           (numbers (mapcar #'parse-decimal-parameter parts)))
+      (when (and (= (length numbers) 3)
+                 (every #'integerp numbers))
+        (destructuring-bind (code column row) numbers
+          (when (and (>= column 1) (>= row 1))
+            (let* ((base (logand code 3))
+                   (wheel-p (logbitp 6 code))
+                   (button (cond
+                             (wheel-p (case base
+                                        (0 :wheel-up)
+                                        (1 :wheel-down)
+                                        (2 :wheel-left)
+                                        (t :other)))
+                             (t (case base
+                                  (0 :left)
+                                  (1 :middle)
+                                  (2 :right)
+                                  (t :other)))))
+                   (modifiers (append (when (logbitp 2 code) '(:shift))
+                                      (when (logbitp 3 code) '(:meta))
+                                      (when (logbitp 4 code) '(:control))))
+                   (action (cond
+                             (wheel-p :wheel)
+                             ((char= final #\m) :release)
+                             ((logbitp 5 code) :drag)
+                             (t :press))))
+              (finish-key input nil)
+              (push (list :mouse button action (1- column) (1- row) modifiers)
+                    (input-events input)))))))))
+
+(defun finish-csi-or-key (input final)
+  (declare (type input input)
+           (type character final))
+  (let ((parameters (input-parameters input)))
+    (cond
+      ((and (eq (input-prefix input) :csi)
+            (string= parameters "200")
+            (char= final #\~))
+       (finish-key input nil)
+       (begin-paste input))
+      ((and (eq (input-prefix input) :csi)
+            (string= parameters "201")
+            (char= final #\~))
+       (finish-key input nil))
+      ((and (eq (input-prefix input) :csi)
+            (member final '(#\M #\m))
+            (plusp (length parameters))
+            (char= (char parameters 0) #\<))
+       (decode-mouse-sequence input parameters final))
+      (t
+       (finish-key input (unless (eq (input-prefix input) :discard)
+                           (sequence-key (input-prefix input)
+                                         parameters
+                                         final)))))))
 
 (defun decode-sequence-byte (input byte)
   (declare (type input input)
            (type (unsigned-byte 8) byte))
   (cond ((<= #x40 byte #x7e)
-         (finish-key input (unless (eq (input-prefix input) :discard)
-                             (sequence-key (input-prefix input)
-                                           (input-parameters input)
-                                           (code-char byte)))))
-        ((>= (length (input-parameters input)) 8)
+         (finish-csi-or-key input (code-char byte)))
+        ((>= (length (input-parameters input)) 32)
          (setf (input-prefix input) :discard))
         ((not (eq (input-prefix input) :discard))
          (setf (input-parameters input)
@@ -637,6 +863,9 @@ Parameter:
 (defun decode-byte (input byte)
   (declare (type input input)
            (type (unsigned-byte 8) byte))
+  (when (input-paste-p input)
+    (decode-paste-byte input byte)
+    (return-from decode-byte nil))
   ;; A non-continuation starts a new key, even after a broken UTF-8 prefix.
   (when (and (plusp (input-remaining input))
              (not   (<= #x80 byte #xbf)))
@@ -699,9 +928,11 @@ Parameter:
                     (>= (get-internal-real-time) (input-deadline input)))
            (expire-prefix input)))
         (:eof
-         (if (plusp (input-remaining input))
-             (finish-key input (code-char #xfffd))
-             (expire-prefix input))
+         (cond ((input-paste-p input)
+                (finish-paste input))
+               ((plusp (input-remaining input))
+                (finish-key input (code-char #xfffd)))
+               (t (expire-prefix input)))
          (setf (input-eof-p input) t))))))
 
 (defun read-event (terminal)

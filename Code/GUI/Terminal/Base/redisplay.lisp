@@ -144,10 +144,28 @@ than the viewport starts at the left edge; the presentation clamps its caret."
         (values (nreverse lines) cursor top left buffer buffer-time
                 geometries follow-p)))))
 
+(defun menu-height (frame rows)
+  (let ((menu (frame-completion-menu frame)))
+    (if menu (min 7 (max 0 (- rows 3)) (length (completion-menu-candidates menu))) 0)))
+
+(defun menu-row-text (menu item index)
+  (format nil "~A ~D/~D ~A~@[  ~A~]" (if (= index (completion-menu-index menu)) ">" " ")
+          (1+ index) (length (completion-menu-candidates menu))
+          (or (candidate-label item) (candidate-text item)) (candidate-annotation item)))
+
+(defun menu-spans (frame cols rows)
+  (let* ((menu (frame-completion-menu frame)) (height (menu-height frame rows)))
+    (when (plusp height)
+      (let* ((index (completion-menu-index menu)) (start (* height (floor index height))))
+        (loop for item in (nthcdr start (completion-menu-candidates menu)) for i from start
+              for row from (- rows height 1) below (1- rows)
+              append (text-spans (frame-terminal frame) (menu-row-text menu item i)
+                                 0 cols row (if (= index i) :inverse :normal)))))))
+
 (defun body-size (frame cols rows)
   (declare (type frame frame)
            (type (integer 0 *) cols rows))
-  (cons cols (cond ((>= rows 3) (- rows 2))
+  (cons cols (cond ((>= rows 3) (- rows 2 (menu-height frame rows)))
                    ((and (= rows 1) (frame-prompt frame)) 0)
                    (t (min rows 1)))))
 
@@ -172,9 +190,11 @@ than the viewport starts at the left edge; the presentation clamps its caret."
            (type window window))
   (let* ((view (core:view window))
          (point (edit:point (core:site view))))
-    (format nil "~:[-~;*~] Climacs  L~D C~D  ~A (~A)" (frame-modified-p frame)
+    (format nil "~:[-~;*~] Climacs  L~D C~D  ~A (~A)~{ ~A~}" (frame-modified-p frame)
             (1+ (c:line-number point)) (c:index point)
-            (view-display-name view) (core:view-name view))))
+            (view-display-name view) (core:view-name view)
+            (mapcar (lambda (name) (string-capitalize (symbol-name name)))
+                    (view-minor-modes view)))))
 
 (defun same-line-layout-p (lines cached)
   (and (= (length lines) (length cached))
@@ -187,7 +207,13 @@ than the viewport starts at the left edge; the presentation clamps its caret."
            (type (or null cons) cursor))
   (let* ((terminal (frame-terminal frame))
          (prompt   (frame-prompt frame))
-         (echo     (or prompt (frame-message frame)))
+         (menu     (frame-completion-menu frame))
+         (echo     (if (and menu (zerop (menu-height frame rows)))
+                       (format nil "~A ~A" (or prompt "")
+                               (menu-row-text menu (nth (completion-menu-index menu)
+                                                        (completion-menu-candidates menu))
+                                              (completion-menu-index menu)))
+                       (or prompt (frame-message frame))))
          (body     (if display-lines
                        (loop :for row :in display-lines
                              :append (display-row-spans row))
@@ -202,7 +228,7 @@ than the viewport starts at the left edge; the presentation clamps its caret."
       (setf cursor (list (min (1- cols) (or (frame-prompt-cursor frame)
                                             (text-column terminal prompt (length prompt))))
                          (1- rows))))
-    (term:present terminal cols rows (append body status message) cursor (cdr *body-size*))))
+    (term:present terminal cols rows (append body status (menu-spans frame cols rows) message) cursor (cdr *body-size*))))
 
 (defun redisplay (frame)
   "Submit at most one frame. A stale size is retried by the next resize event."

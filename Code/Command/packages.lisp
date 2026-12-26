@@ -8,11 +8,37 @@
    #:command-name
    #:command-function
    #:command-prompts
+   #:command-prompt-specs
+   #:copy-command-prompt
+   #:command-prompt
+   #:command-prompt-p
+   #:command-prompt-label
+   #:command-prompt-default
+   #:command-prompt-completion
+   #:command-prompt-validate
+   #:command-defaults
+   #:command-aliases
+   #:command-summary
+   #:command-documentation
+   #:command-category
+   #:command-completion
+   #:command-modes
+   #:command-availability
+   #:command-visibility
+   #:command-interactive-p
+   #:command-context-modes
+   #:command-availability-status
+   #:command-availability-reason
+   #:command-available-p
+   #:command-numeric-policy
+   #:command-mutation-policy
    #:make-command
    #:register-command
    #:unregister-command
    #:find-command
    #:command-names
+   #:command-all-names
+   #:command-registry-issues
    #:invocation
    #:pass-numeric-argument-as-argument
    #:repeat-according-to-numeric-argument

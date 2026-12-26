@@ -29,13 +29,19 @@
           (frame-message frame) (format nil "~D cursor~:P" (edit:site-count buffer)))
     :redraw))
 
-(loop :for (key name action) :in '((#\+ "add-cursor" :add)
-                                    (#\- "pop-cursor" :pop)
-                                    (#\= "rotate-cursors" :rotate)
-                                    (#\_ "remove-other-cursors" :clear))
-      :do (bind-key *global-table* (list (list :meta key)) 'site-command action)
-          (let ((operation action))
-            (register-command name (lambda (frame) (site-command frame operation)))))
+(loop :for (key name action summary) :in
+        '((#\+ "add-cursor" :add "Add another cursor on the next line")
+          (#\- "pop-cursor" :pop "Remove the most recently added cursor")
+          (#\= "rotate-cursors" :rotate "Rotate the active editing site")
+          (#\_ "remove-other-cursors" :clear "Remove all but the primary cursor"))
+      :do (let ((operation action))
+            (register-command name
+                              (lambda (frame) (site-command frame operation))
+                              nil
+                              :category :cursor
+                              :mutation-policy :none
+                              :summary summary)
+            (bind-key *global-table* (list (list :meta key)) name)))
 
 (defun recenter (frame)
   (let* ((window (current-window frame))
@@ -63,12 +69,33 @@
              (setf (viewport-request-follow-p (window-pending-viewport window)) t))))
     :redraw))
 
-(bind-key *global-table* '((:control #\l)) 'recenter)
-(bind-key *global-table* '((:control #\v)) 'scroll-page 1)
-(bind-key *global-table* '((:meta #\v)) 'scroll-page -1)
-(register-command "recenter" #'recenter)
-(register-command "scroll-up" (lambda (frame) (scroll-page frame 1)))
-(register-command "scroll-down" (lambda (frame) (scroll-page frame -1)))
+(register-command "recenter" #'recenter nil
+                  :category :viewport
+                  :mutation-policy :none
+                  :summary "Redraw the view with point near the center")
+(register-command "scroll-up" (lambda (frame) (scroll-page frame 1)) nil
+                  :category :viewport
+                  :mutation-policy :none
+                  :summary "Scroll the view down one page")
+(register-command "scroll-down" (lambda (frame) (scroll-page frame -1)) nil
+                  :category :viewport
+                  :mutation-policy :none
+                  :summary "Scroll the view up one page")
+(register-command "page-down" (lambda (frame) (scroll-page frame 1)) nil
+                  :visibility :key-only
+                  :category :viewport
+                  :mutation-policy :none
+                  :summary "Scroll one page downward")
+(register-command "page-up" (lambda (frame) (scroll-page frame -1)) nil
+                  :visibility :key-only
+                  :category :viewport
+                  :mutation-policy :none
+                  :summary "Scroll one page upward")
+(bind-key *global-table* '((:control #\l)) "recenter")
+(bind-key *global-table* '(:page-down) "page-down")
+(bind-key *global-table* '(:page-up) "page-up")
+(bind-key *global-table* '((:control #\v)) "page-down")
+(bind-key *global-table* '((:meta #\v)) "page-up")
 
 ;;; Keep literal search directional without materializing two attached cursors
 ;;; per match. Search visits lines up to the next hit; highlighting only needs
@@ -196,14 +223,28 @@
              (update-isearch frame state)))
     :redraw))
 
-(bind-key *global-table* '((:control #\s)) 'start-search nil)
-(bind-key *global-table* '((:control #\r)) 'start-search t)
 (register-command "search-forward" (lambda (frame query) (start-search frame nil query))
-                  '("Search: "))
+                  '("Search: ")
+                  :category :search
+                  :mutation-policy :none
+                  :summary "Search forward for literal text")
 (register-command "search-backward" (lambda (frame query) (start-search frame t query))
-                  '("Search backward: "))
-(register-command "isearch-forward" (lambda (frame) (start-search frame nil)))
-(register-command "isearch-backward" (lambda (frame) (start-search frame t)))
+                  '("Search backward: ")
+                  :category :search
+                  :mutation-policy :none
+                  :summary "Search backward for literal text")
+(register-command "isearch-forward" (lambda (frame) (start-search frame nil))
+                  nil
+                  :category :search
+                  :mutation-policy :none
+                  :summary "Start incremental literal search forward")
+(register-command "isearch-backward" (lambda (frame) (start-search frame t))
+                  nil
+                  :category :search
+                  :mutation-policy :none
+                  :summary "Start incremental literal search backward")
+(bind-key *global-table* '((:control #\s)) "isearch-forward")
+(bind-key *global-table* '((:control #\r)) "isearch-backward")
 
 (defmethod editor-decorations ((view terminal-view) lines)
   (let* ((primary (core:site view))

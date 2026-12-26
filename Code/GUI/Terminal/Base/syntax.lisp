@@ -21,6 +21,11 @@
 (defmethod core:view-name ((view common-lisp-terminal-view))
   "Common Lisp")
 
+(defmethod major-mode ((view common-lisp-terminal-view)) :common-lisp)
+
+(defmethod initialize-instance :after ((view common-lisp-terminal-view) &key)
+  (set-minor-mode view :paredit t))
+
 ;;; Analyzer update hook for terminal views
 
 (defmethod core:update-view-from-analyzer ((view terminal-view)
@@ -33,23 +38,7 @@
 
 (defmethod second-climacs-syntax-common-lisp:set-common-lisp-mode
     ((view terminal-view))
-  (let* ((buffer (view-buffer view))
-         (existing (core:analyzer view))
-         (analyzer (if (and (typep existing 'incrementalist:analyzer)
-                            (eq (incrementalist:buffer existing) buffer))
-                       existing
-                       (make-instance 'incrementalist:analyzer :buffer buffer)))
-         (changed-p nil))
-    (unless (typep view 'common-lisp-terminal-view)
-      (change-class view 'common-lisp-terminal-view)
-      (setf changed-p t))
-    (unless (eq (core:analyzer view) analyzer)
-      (reinitialize-instance view :analyzer analyzer)
-      (setf changed-p t))
-    (setf (second-climacs-syntax-common-lisp:buffer-analyzer buffer) analyzer)
-    (when changed-p
-      (invalidate-syntax-decorations view))
-    view))
+  (transition-major-mode view 'common-lisp-terminal-view '(:paredit)))
 
 (defun set-common-lisp-mode (view)
   "Put VIEW into Common Lisp mode, preserving its buffer and view metadata."
@@ -294,82 +283,564 @@ and returns NIL without collecting full-buffer decorations."
       (incrementalist:update analyzer))
     (perform-syntax-edit frame 'second-climacs-syntax-common-lisp:fill-paragraph analyzer)))
 
-(defun com-fundamental-mode (frame)
-  (let* ((view (current-view frame)) (buffer (view-buffer view)))
-    (when (typep view 'common-lisp-terminal-view)
-      (change-class view 'terminal-view
-                    :analyzer (make-instance 'core:null-analyzer :buffer buffer))
-      (setf (core:buffer-analyzer buffer) nil))
-    (setf (frame-message frame) "Fundamental mode"))
-  :redraw)
-
 (defun com-common-lisp-mode (frame)
   (set-common-lisp-mode (core:view (current-window frame)))
   (setf (frame-message frame) "Common Lisp mode")
   :redraw)
 
+;;; Symbol and package completion
+
+(defun symbol-delimiter-p (character)
+  (or (member character '(#\Space #\Tab #\Newline #\Return
+                          #\( #\) #\" #\; #\, #\' #\` #\[ #\] #\{ #\}
+                          #\#))
+      (not (graphic-char-p character))))
+
+(defun symbol-token-start (text index)
+  (declare (type string text)
+           (type (integer 0 *) index))
+  (let ((start (min index (length text))))
+    (loop :while (and (plusp start)
+                      (not (symbol-delimiter-p (char text (1- start)))))
+          :do (decf start))
+    start))
+
+(defun parse-symbol-token (token)
+  "Return (VALUES PACKAGE-DESIGNATOR DISPLAY-PREFIX SYMBOL-PREFIX EXTERNAL-ONLY-P)."
+  (declare (type string token))
+  (let ((last-colon (position #\: token :from-end t)))
+    (if (null last-colon)
+        (values nil "" token nil)
+        (let* ((double-p (and (plusp last-colon)
+                              (char= (char token (1- last-colon)) #\:)))
+               (package-end (if double-p (1- last-colon) last-colon))
+               (package-part (subseq token 0 package-end))
+               (display-prefix (subseq token 0 (1+ last-colon)))
+               (symbol-prefix (subseq token (1+ last-colon))))
+          (values (if (zerop (length package-part))
+                      "KEYWORD"
+                      package-part)
+                  display-prefix
+                  symbol-prefix
+                  (and (not double-p)
+                       (plusp (length package-part))))))))
+
+(defun view-current-package (view)
+  "Use the last real top-level IN-PACKAGE at or before point, as navigation does."
+  (let ((name (source-package-name view (source-position (edit:point (view-buffer view))))))
+    (or (find-package name) (find-package "COMMON-LISP-USER"))))
+
+(defun package-completion-names (package external-only-p)
+  (let ((seen (make-hash-table :test #'equal))
+        (names ()))
+    (flet ((add (symbol)
+             (let ((name (symbol-name symbol)))
+               (unless (gethash name seen)
+                 (setf (gethash name seen) t)
+                 (push name names)))))
+      (if external-only-p
+          (do-external-symbols (symbol package) (add symbol))
+          (do-symbols (symbol package) (add symbol))))
+    names))
+
+(defun adapt-completion-case (typed name)
+  (cond ((every #'lower-case-p typed) (string-downcase name))
+        ((every #'upper-case-p typed) (string-upcase name))
+        ((some #'upper-case-p typed) name)
+        (t (string-downcase name))))
+
+(defun symbol-completion-candidates (view token)
+  (multiple-value-bind (package-designator display-prefix symbol-prefix external-only-p)
+      (parse-symbol-token token)
+    (let ((package (if package-designator
+                       (find-package (string-upcase package-designator))
+                       (view-current-package view))))
+      (when package
+        (let ((upper-prefix (string-upcase symbol-prefix))
+              (result ()))
+          (dolist (name (package-completion-names package external-only-p))
+            (when (string-prefix-p upper-prefix name)
+              (push (concatenate 'string
+                                 display-prefix
+                                 (adapt-completion-case symbol-prefix name))
+                    result)))
+          (sort result #'string<))))))
+
+(defun replace-primary-range (frame line start end text)
+  (let* ((point (current-cursor frame))
+         (buffer (c:buffer point))
+         (line-object (c:find-line buffer line))
+         (count (c:item-count line-object))
+         (start (max 0 (min start count)))
+         (end (max start (min end count))))
+    (edit:move-cursor-to-line point line-object start)
+    (loop :repeat (- end start) :do (c:delete-item-after point))
+    (when (plusp (length text))
+      (edit:insert-items point text))
+    (edit:move-cursor-to-line point line-object (+ start (length text)))
+    (setf (edit:preferred-column (edit:site buffer)) (+ start (length text))
+          (window-follow-p (current-window frame)) t))
+  :redraw)
+
+(defun browse-symbol-completions (frame line start end candidates)
+  "Keep the source untouched until Return. Restoring text after speculative
+edits would still change the revision and disturb marks and jump targets."
+  (let ((menu (make-completion-menu
+               :viewport (saved-viewport-request (current-window frame))
+               :candidates (loop for text in candidates
+                                 collect (make-candidate :text text :id text :start start :end end)))))
+    (setf (frame-completion-menu frame) menu
+          (frame-message frame) "Tab to cycle, Return to insert, C-g to cancel"
+          (frame-key-handler frame)
+          (lambda (target key)
+            (cond ((member key '(:tab :right :down)) (move-menu-selection menu 1))
+                  ((member key '(:left :up)) (move-menu-selection menu -1))
+                  (t
+                   (dismiss-completions target)
+                   (setf (frame-key-handler target) nil (frame-message target) "")
+                   (cond ((eq key :return)
+                          (replace-primary-range target line start end
+                                                 (candidate-text (selected-candidate menu)))
+                          (setf (frame-message target) "Complete") :redraw)
+                         ((or (equal key '(:control #\g)) (eq key :escape))
+                          (setf (frame-message target) "Quit") :redraw)
+                         (t (handle-key target key)))))))
+    :redraw))
+
+(defun complete-symbol (frame)
+  "Complete the Common Lisp symbol or package-qualified symbol at point."
+  (let* ((view (current-view frame))
+         (analyzer (core:analyzer view)))
+    (if (not (typep analyzer 'incrementalist:analyzer))
+        (progn
+          (setf (frame-message frame) "Command requires Common Lisp mode")
+          :redraw)
+        (let* ((point (current-cursor frame))
+               (buffer (c:buffer point))
+               (line (c:line-number point))
+               (index (c:index point))
+               (text (coerce (c:items (c:find-line buffer line)) 'string))
+               (start (symbol-token-start text index))
+               (token (subseq text start index))
+               (candidates (symbol-completion-candidates view token)))
+          (cond
+            ((zerop (length token))
+             (setf (frame-message frame) "No symbol at point")
+             :redraw)
+            ((null candidates)
+             (setf (frame-message frame)
+                   (format nil "No completions for ~A" token))
+             :redraw)
+            ((= (length candidates) 1)
+             (replace-primary-range frame line start index (first candidates))
+             (setf (frame-key-handler frame) nil
+                   (frame-message frame) "Complete")
+             :redraw)
+            (t
+             (browse-symbol-completions frame line start index candidates)))))))
+
+;;; Paredit delimiter editing
+
+(defun com-paredit-open-paren (frame)
+  (perform-edit frame 'edit:insert-delimiter-pair #\())
+
+(defun com-paredit-close-paren (frame)
+  (handler-case
+      (perform-edit frame 'edit:move-past-closing-delimiter #\)
+                          :whitespace :move-past)
+    (edit:no-closing-delimiter-error ()
+      (perform-edit frame 'edit:insert-item #\)))))
+
+(defun com-paredit-double-quote (frame)
+  (perform-edit frame 'edit:move-past-closing-delimiter-or-insert-delimiter-pair #\"))
+
+(defun com-paredit-vertical-line (frame)
+  (perform-edit frame 'edit:move-past-closing-delimiter-or-insert-delimiter-pair #\|))
+
+(defun paredit-delete-callback (direction)
+  (lambda (cursor obstacle)
+    (ecase obstacle
+      (:outside
+       (edit:move cursor edit:item direction))
+      (:inside
+       (edit:delete cursor edit:item (edit:opposite-direction direction))))))
+
+(defun com-paredit-delete-forward (frame)
+  (perform-edit frame 'edit:delete-delimiter-pair-or-item :forward
+                :if-not-empty (paredit-delete-callback :forward)))
+
+(defun com-paredit-delete-backward (frame)
+  (perform-edit frame 'edit:delete-delimiter-pair-or-item :backward
+                :if-not-empty (paredit-delete-callback :backward)))
+
+(defun com-surround-expression (frame opening)
+  (perform-syntax-edit frame 'edit:surround-with-delimiter-pair
+                       text.editing.expression:expression :forward opening
+                       :count 1))
+
+(defun com-surround-expression-parens (frame)
+  (com-surround-expression frame #\())
+
+(defun com-surround-expression-double-quote (frame)
+  (com-surround-expression frame #\"))
+
+(defun com-surround-expression-vertical-line (frame)
+  (com-surround-expression frame #\|))
+
+;;; Common Lisp evaluation and loading
+
+(defun buffer-line-text (buffer line)
+  (coerce (c:items (c:find-line buffer line)) 'string))
+
+(defun source-position-before-p (left right)
+  (or (< (car left) (car right))
+      (and (= (car left) (car right)) (< (cdr left) (cdr right)))))
+
+(defun buffer-range-text (buffer start end)
+  (when (source-position-before-p end start)
+    (rotatef start end))
+  (let* ((start-line (car start)) (start-column (cdr start))
+         (end-line (car end)) (end-column (cdr end)))
+    (with-output-to-string (output)
+      (if (= start-line end-line)
+          (let* ((text (buffer-line-text buffer start-line))
+                 (lo (max 0 (min start-column (length text))))
+                 (hi (max lo (min end-column (length text)))))
+            (write-string (subseq text lo hi) output))
+          (let* ((first (buffer-line-text buffer start-line))
+                 (lo (max 0 (min start-column (length first)))))
+            (write-string (subseq first lo) output)
+            (write-char #\Newline output)
+            (loop :for line :from (1+ start-line) :below end-line
+                  :do (write-string (buffer-line-text buffer line) output)
+                      (write-char #\Newline output))
+            (let* ((last (buffer-line-text buffer end-line))
+                   (hi (max 0 (min end-column (length last)))))
+              (write-string (subseq last 0 hi) output)))))))
+
+(defun current-buffer-position (cursor)
+  (cons (c:line-number cursor) (c:index cursor)))
+
+(defun expression-node-p (expression)
+  (not (or (typep expression 'incrementalist:comment-wad)
+           (typep expression 'incrementalist:ignored-wad)
+           (typep expression 'incrementalist:text-wad))))
+
+(defun top-level-expression-containing-point (buffer point)
+  (let ((outermost nil))
+    (text.editing.expression:map-expressions-containing-cursor
+     (lambda (expression)
+       (when (expression-node-p expression)
+         (setf outermost expression)))
+     point :ast
+     :start-relation '<= :end-relation '<)
+    outermost))
+
+(defun expression-source-text (buffer expression)
+  (multiple-value-bind (start-line start-column end-line end-column)
+      (text.editing.expression:range expression)
+    (buffer-range-text buffer
+                       (cons start-line start-column)
+                       (cons end-line end-column))))
+
+(defun read-source-form (source)
+  (with-input-from-string (input source)
+    (read input nil :eof)))
+
+(defun evaluate-source-forms (source)
+  (with-input-from-string (input source)
+    (loop with eof = (gensym) with results = nil
+          for form = (read input nil eof) until (eq form eof)
+          do (setf results (multiple-value-list (eval form)))
+          finally (return (values-list results)))))
+
+(defun format-evaluation-value (value)
+  (let ((*print-length* 8)
+        (*print-level* 4)
+        (*print-circle* t)
+        (*print-pretty* nil))
+    (prin1-to-string value)))
+
+(defun sanitize-terminal-message (text)
+  (declare (type string text))
+  (with-output-to-string (output)
+    (loop :for character :across text
+          :for count :from 0
+          :while (< count 300)
+          :do (write-char (if (member character '(#\Newline #\Return #\Tab))
+                              #\Space
+                              character)
+                          output))))
+
+(defun report-evaluation-error (frame prefix condition)
+  (setf (frame-message frame)
+        (sanitize-terminal-message
+         (format nil "~A: ~A" prefix condition)))
+  :redraw)
+
+
+
+(defun ensure-common-lisp-view (frame)
+  (let ((view (current-view frame)))
+    (and (typep (core:analyzer view) 'incrementalist:analyzer) view)))
+
+(defun com-eval-defun (frame) (run-source-command frame :defun :eval "Eval defun"))
+(defun com-eval-region (frame) (run-source-command frame :region :eval "Eval region"))
+(defun com-eval-buffer (frame) (run-source-command frame :buffer :eval "Eval buffer"))
+
+(defun compile-defun-form (form)
+  (unless (and (consp form) (eq (first form) 'cl:defun))
+    (error "Compile defun requires a defun form"))
+  (destructuring-bind (name lambda-list &body body) (rest form)
+    (multiple-value-bind (function warnings-p failure-p)
+        (compile name `(lambda ,lambda-list ,@body))
+      (declare (ignore warnings-p))
+      (if failure-p
+          (error "Compilation failed for ~A" name)
+          function))))
+
+(defun com-compile-defun (frame) (run-source-command frame :defun :compile-defun "Compile defun"))
+
+(defun load-file-from-path (frame path-input)
+  (let ((pathname (resolve-file-pathname path-input)))
+    (if pathname
+        (execute-lisp frame "Load file" (lambda () (load pathname :verbose nil :print nil))
+                      :prefix "Loaded")
+        (progn (setf (frame-message frame) "Quit") :redraw))))
+
+(defun com-load-file (frame)
+  (if (null (ensure-common-lisp-view frame))
+      (progn
+        (setf (frame-message frame) "Command requires Common Lisp mode")
+        :redraw)
+      (prompt-string
+       frame "Load file: "
+       (lambda (input) (load-file-from-path frame input))
+       nil
+       :completion :path)))
+
+;;; Incremental indentation
+
+(defun indentation-error-message (frame label condition)
+  (setf (frame-message frame)
+        (sanitize-terminal-message (format nil "~A: ~A" label condition)))
+  :redraw)
+
+(defun active-region-line-range (view)
+  (let* ((buffer (view-buffer view))
+         (site (edit:site buffer))
+         (mark (edit:mark site)))
+    (unless (and mark (edit:mark-active-p site))
+      (error "No active region"))
+    (let ((start (current-buffer-position mark))
+          (end (current-buffer-position (edit:point site))))
+      (when (source-position-before-p end start)
+        (rotatef start end))
+      (let ((start-line (car start))
+            (end-line (car end))
+            (end-column (cdr end)))
+        (when (and (> end-line start-line) (zerop end-column))
+          (decf end-line))
+        (values start-line end-line)))))
+
+(defun indent-line-at-number (frame cache line-number)
+  (edit:with-cloned-cursor (cursor (current-cursor frame))
+    (edit:move-cursor-to-line cursor line-number 0)
+    (second-climacs-syntax-common-lisp:indent-line cache cursor)))
+
+(defun com-indent-line (frame)
+  (let ((view (ensure-common-lisp-view frame)))
+    (if (null view)
+        (progn
+          (setf (frame-message frame) "Command requires Common Lisp mode")
+          :redraw)
+        (handler-case
+            (let ((analyzer (core:analyzer view)))
+              (incrementalist:update analyzer)
+              (second-climacs-syntax-common-lisp:indent-line
+               (incrementalist:cache analyzer) (current-cursor frame))
+              (setf (window-follow-p (current-window frame)) t)
+              :redraw)
+          (error (condition)
+            (indentation-error-message frame "Indent line" condition))))))
+
+(defun com-indent-region (frame)
+  (let ((view (ensure-common-lisp-view frame)))
+    (if (null view)
+        (progn
+          (setf (frame-message frame) "Command requires Common Lisp mode")
+          :redraw)
+        (handler-case
+            (multiple-value-bind (start-line end-line)
+                (active-region-line-range view)
+              (let ((analyzer (core:analyzer view)))
+                (loop :for line :from start-line :to end-line
+                      :do (incrementalist:update analyzer)
+                          (indent-line-at-number
+                           frame (incrementalist:cache analyzer) line))
+                (setf (window-follow-p (current-window frame)) t)
+                :redraw))
+          (error (condition)
+            (indentation-error-message frame "Indent region" condition))))))
+
+(defun com-indent-buffer (frame)
+  (let ((view (ensure-common-lisp-view frame)))
+    (if (null view)
+        (progn
+          (setf (frame-message frame) "Command requires Common Lisp mode")
+          :redraw)
+        (handler-case
+            (let ((analyzer (core:analyzer view))
+                  (count (c:line-count (view-buffer view))))
+              (loop :for line :below count
+                    :do (incrementalist:update analyzer)
+                        (indent-line-at-number
+                         frame (incrementalist:cache analyzer) line))
+              (setf (window-follow-p (current-window frame)) t)
+              :redraw)
+          (error (condition)
+            (indentation-error-message frame "Indent buffer" condition))))))
+
 ;;; Command table
 
 (defvar *common-lisp-command-table* nil)
 
+(defun register-common-lisp-command (name function &optional prompts &rest options)
+  (apply #'register-command name function prompts
+         (append (list :modes '(:common-lisp)
+                       :category :syntax
+                       :mutation-policy :buffer)
+                 options)))
+
 (defun populate-common-lisp-command-table (table)
-  (register-command "forward-expression" #'com-forward-expression)
-  (register-command "backward-expression" #'com-backward-expression)
-  (register-command "forward-toplevel-expression"
-                    #'com-forward-toplevel-expression)
-  (register-command "backward-toplevel-expression"
-                    #'com-backward-toplevel-expression)
-  (register-command "mark-expression" #'com-mark-expression)
-  (register-command "raise-expression" #'com-raise-expression)
-  (register-command "splice-expression" #'com-splice-expression)
-  (register-command "split-expression" #'com-split-expression)
-  (register-command "split-toplevel-expression"
-                    #'com-split-toplevel-expression)
-  (register-command "join-expressions" #'com-join-expressions)
-  (register-command "eject-expression-forward"
-                    #'com-eject-expression-forward)
-  (register-command "eject-expression-backward"
-                    #'com-eject-expression-backward)
-  (register-command "absorb-expression-forward"
-                    #'com-absorb-expression-forward)
-  (register-command "absorb-expression-backward"
-                    #'com-absorb-expression-backward)
-  (register-command "delete-semi-line-or-expressions"
-                    #'com-delete-semi-line-or-expressions)
-  (register-command "fill-paragraph" #'com-fill-paragraph)
-  (register-command "common-lisp-mode" #'com-common-lisp-mode)
-  (register-command "fundamental-mode" #'com-fundamental-mode)
+  (register-common-lisp-command "forward-expression" #'com-forward-expression
+                                nil :mutation-policy :none)
+  (register-common-lisp-command "backward-expression" #'com-backward-expression
+                                nil :mutation-policy :none)
+  (register-common-lisp-command "forward-toplevel-expression"
+                                #'com-forward-toplevel-expression
+                                nil :mutation-policy :none)
+  (register-common-lisp-command "backward-toplevel-expression"
+                                #'com-backward-toplevel-expression
+                                nil :mutation-policy :none)
+  (register-common-lisp-command "mark-expression" #'com-mark-expression
+                                nil :mutation-policy :none)
+  (register-common-lisp-command "raise-expression" #'com-raise-expression)
+  (register-common-lisp-command "splice-expression" #'com-splice-expression)
+  (register-common-lisp-command "split-expression" #'com-split-expression)
+  (register-common-lisp-command "split-toplevel-expression"
+                                #'com-split-toplevel-expression)
+  (register-common-lisp-command "join-expressions" #'com-join-expressions)
+  (register-common-lisp-command "eject-expression-forward"
+                                #'com-eject-expression-forward)
+  (register-common-lisp-command "eject-expression-backward"
+                                #'com-eject-expression-backward)
+  (register-common-lisp-command "absorb-expression-forward"
+                                #'com-absorb-expression-forward)
+  (register-common-lisp-command "absorb-expression-backward"
+                                #'com-absorb-expression-backward)
+  (register-common-lisp-command "delete-semi-line-or-expressions"
+                                #'com-delete-semi-line-or-expressions)
+  (register-common-lisp-command "fill-paragraph" #'com-fill-paragraph
+                                nil :category :editing)
+  (register-common-lisp-command "complete-symbol" #'complete-symbol
+                                nil :category :completion)
+  (register-common-lisp-command "eval-defun" #'com-eval-defun
+                                nil :category :evaluation :mutation-policy :external)
+  (register-common-lisp-command "eval-region" #'com-eval-region
+                                nil :category :evaluation :mutation-policy :external)
+  (register-common-lisp-command "eval-buffer" #'com-eval-buffer
+                                nil :category :evaluation :mutation-policy :external)
+  (register-common-lisp-command "compile-defun" #'com-compile-defun
+                                nil :category :compilation :mutation-policy :external)
+  (register-common-lisp-command "load-file" #'com-load-file
+                                nil :category :evaluation :mutation-policy :external)
+  (register-common-lisp-command "indent-line" #'com-indent-line
+                                nil :category :indentation)
+  (register-common-lisp-command "indent-region" #'com-indent-region
+                                nil :category :indentation)
+  (register-common-lisp-command "indent-buffer" #'com-indent-buffer
+                                nil :category :indentation)
+  (register-common-lisp-command "paredit-insert-parens" #'com-paredit-open-paren
+                                nil :category :paredit)
+  (register-common-lisp-command "paredit-close-paren" #'com-paredit-close-paren
+                                nil :category :paredit)
+  (register-common-lisp-command "paredit-double-quote" #'com-paredit-double-quote
+                                nil :category :paredit)
+  (register-common-lisp-command "paredit-vertical-line" #'com-paredit-vertical-line
+                                nil :category :paredit)
+  (register-common-lisp-command "paredit-delete-forward"
+                                #'com-paredit-delete-forward
+                                nil :category :paredit)
+  (register-common-lisp-command "paredit-delete-backward"
+                                #'com-paredit-delete-backward
+                                nil :category :paredit)
+  (register-common-lisp-command "surround-expression-parens"
+                                #'com-surround-expression-parens
+                                nil :category :paredit)
+  (register-common-lisp-command "surround-expression-string"
+                                #'com-surround-expression-double-quote
+                                nil :category :paredit)
+  (register-common-lisp-command "surround-expression-vertical-line"
+                                #'com-surround-expression-vertical-line
+                                nil :category :paredit)
+  (register-command "common-lisp-mode" #'com-common-lisp-mode nil
+                    :category :mode
+                    :mutation-policy :configuration
+                    :summary "Switch the current view to Common Lisp mode")
   (flet ((expression-command (name operation &rest arguments)
-           (register-command name
-                             (lambda (frame)
-                               (apply #'perform-syntax-edit frame operation
-                                      text.editing.expression:expression arguments)))))
+           (register-common-lisp-command
+            name
+            (lambda (frame)
+              (apply #'perform-syntax-edit frame operation
+                     text.editing.expression:expression arguments)))))
     (expression-command "transpose-expressions" 'transpose-neighbors)
     (expression-command "delete-expression" 'edit:delete :forward)
     (expression-command "backward-delete-expression" 'edit:delete :backward)
     (expression-command "upcase-expression" 'edit:change-case :forward :up)
     (expression-command "downcase-expression" 'edit:change-case :forward :down)
     (expression-command "capitalize-expression" 'edit:change-case :forward :capital))
-  (register-command "mark-toplevel-expression"
-                    (lambda (frame)
-                      (perform-syntax-edit frame 'edit:mark-object
-                                           text.editing.expression:toplevel-expression :forward)))
+  (register-common-lisp-command
+   "mark-toplevel-expression"
+   (lambda (frame)
+     (perform-syntax-edit frame 'edit:mark-object
+                          text.editing.expression:toplevel-expression :forward))
+   nil :mutation-policy :none)
   (bind-key table '((:meta (:control #\t))) "transpose-expressions")
   (bind-key table '((:meta (:control #\d))) "delete-expression")
-  (bind-key table '((:meta (:control #\f))) 'com-forward-expression)
-  (bind-key table '((:meta (:control #\b))) 'com-backward-expression)
-  (bind-key table '((:meta (:control #\e))) 'com-forward-toplevel-expression)
-  (bind-key table '((:meta (:control #\a))) 'com-backward-toplevel-expression)
-  (bind-key table '((:meta (:control #\@))) 'com-mark-expression)
-  (bind-key table '((:meta #\r)) 'com-raise-expression)
-  (bind-key table '((:meta #\s)) 'com-splice-expression)
-  (bind-key table '((:meta #\S)) 'com-split-expression)
-  (bind-key table '((:meta (:control #\s))) 'com-split-toplevel-expression)
-  (bind-key table '((:meta #\J)) 'com-join-expressions)
-  (bind-key table '((:control :left)) 'com-eject-expression-forward)
-  (bind-key table '((:control :right)) 'com-absorb-expression-forward)
+  (bind-key table '((:meta (:control #\f))) "forward-expression")
+  (bind-key table '((:meta (:control #\b))) "backward-expression")
+  (bind-key table '((:meta (:control #\e))) "forward-toplevel-expression")
+  (bind-key table '((:meta (:control #\a))) "backward-toplevel-expression")
+  (bind-key table '((:meta (:control #\@))) "mark-expression")
+  (bind-key table '((:meta #\r)) "raise-expression")
+  (bind-key table '((:meta #\s)) "splice-expression")
+  (bind-key table '((:meta #\S)) "split-expression")
+  (bind-key table '((:meta (:control #\s))) "split-toplevel-expression")
+  (bind-key table '((:meta #\J)) "join-expressions")
+  (bind-key table '((:control :left)) "eject-expression-forward")
+  (bind-key table '((:control :right)) "absorb-expression-forward")
   (bind-key table '((:meta (:control #\k))) "delete-expression")
-  (bind-key table '((:meta #\q)) 'com-fill-paragraph)
+  (bind-key table '((:meta #\q)) "fill-paragraph")
+  (bind-key table '((:meta :tab)) "complete-symbol")
+  (bind-key table '((:meta (:control #\x))) "eval-defun")
+  (bind-key table '(:tab) "indent-line")
+  ;; Lisp's non-structural fallback is a line kill even if the global
+  ;; editing map has been customized. Paredit overrides this locally.
+  (bind-key table '((:control #\k)) "kill-line")
+  table)
+
+(defun populate-paredit-table (table)
+  (bind-key table '(#\() "paredit-insert-parens")
+  (bind-key table '(#\)) "paredit-close-paren")
+  (bind-key table '(#\") "paredit-double-quote")
+  (bind-key table '(#\|) "paredit-vertical-line")
+  (bind-key table '((:control #\d)) "paredit-delete-forward")
+  (bind-key table '(:backspace) "paredit-delete-backward")
+  (bind-key table '((:control #\k)) "delete-semi-line-or-expressions")
+  (bind-key table '((:meta #\()) "surround-expression-parens")
+  (bind-key table '((:meta #\")) "surround-expression-string")
+  (bind-key table '((:meta #\|)) "surround-expression-vertical-line")
   table)
 
 (defun common-lisp-command-table ()
@@ -378,6 +849,9 @@ and returns NIL without collecting full-buffer decorations."
 
 (setf *common-lisp-command-table*
       (populate-common-lisp-command-table (make-command-table *global-table*)))
+
+(register-minor-mode :paredit "Paredit" :major :common-lisp
+                     :table (populate-paredit-table (make-command-table)))
 
 (defmethod view-command-table ((view common-lisp-terminal-view))
   (or (%view-command-table view) (common-lisp-command-table)))

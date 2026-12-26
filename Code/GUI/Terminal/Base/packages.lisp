@@ -11,7 +11,11 @@
            #:terminal-view #:view-decorations #:decoration #:make-decoration
            #:define-face #:compose-row #:scroll-by-columns
            #:bind-key #:dispatch-event #:redisplay
-           #:register-command #:prompt-string #:prompt-choice
+           #:register-command #:find-command #:command-names #:command-all-names
+           #:invoke-registered-command #:invoke-command-descriptor
+           #:resolve-binding-command #:command-available-p
+           #:command-availability-reason #:view-modes
+           #:prompt-string #:prompt-choice
            #:view-command-table #:make-command-table #:frame-key-handler #:handle-key
            #:editor-region-active-p #:deactivate-regions
            #:register-terminal-view-class #:make-view-for-path

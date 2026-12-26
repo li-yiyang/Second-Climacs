@@ -12,14 +12,35 @@ Slot Values:
 + CURSOR: character index of the input cursor (initially at the end);
 + CHOICES: list of acceptable characters for a :choice prompt;
 + CONTINUATION: function called with the accepted string or downcased choice;
-+ LEFT: cached display column scrolled off the left edge to keep the cursor visible."
++ LEFT: cached display column scrolled off the left edge to keep the cursor visible;
++ COMPLETION: completion provider designator (:COMMAND, :PATH, function or
+  symbol) or NIL;
++ EDITOR: private Fundamental editing frame, never attached to the source."
   (kind :string :type (member :string :choice))
   (label "" :type string)
   (input "" :type string)
   (cursor 0 :type (integer 0 *))
   (choices () :type list)
   (continuation nil :type (or null function))
-  (left 0 :type (integer 0 *)))
+  (left 0 :type (integer 0 *))
+  (completion nil :type (or null keyword symbol function))
+  editor history-key (history-index -1) draft)
+
+(defstruct candidate text label annotation id (start 0) end)
+(defstruct completion-menu candidates (index 0) selected viewport)
+
+(defun dismiss-completions (frame)
+  (let ((menu (frame-completion-menu frame)))
+    (when (and menu (completion-menu-viewport menu))
+      (setf (window-pending-viewport (current-window frame)) (completion-menu-viewport menu)))
+    (setf (frame-completion-menu frame) nil)))
+
+(defun make-prompt-editor (frame input cursor)
+  (let* ((editor (make-frame (frame-terminal frame)))
+         (point (current-cursor editor)))
+    (edit:insert-items point input)
+    (edit:move-cursor-to-line point (c:line point) cursor)
+    editor))
 
 (defun validate-continuation (continuation)
   (unless (or (functionp continuation)
@@ -121,12 +142,23 @@ either edge are replaced by spaces so no incomplete glyph is displayed."
         (refresh-prompt frame (max 1 cols))))
     state))
 
-(defun prompt-string (frame label continuation &optional initial)
+(defun string-prefix-p (prefix string &key (test #'char=))
+  (and (<= (length prefix) (length string))
+       (loop :for index :below (length prefix)
+             :always (funcall test (char prefix index) (char string index)))))
+
+(defgeneric prompt-completions (kind input cursor)
+  (:documentation
+   "Return replacement candidates for prompt INPUT before CURSOR.
+KIND is :COMMAND or :PATH.  Each candidate replaces INPUT[0:CURSOR]."))
+
+(defun prompt-string (frame label continuation &optional initial &key completion)
   "Prompt for an editable UTF-8 string.
 
 LABEL prefixes the prompt and INITIAL optionally pre-fills the input with
 the cursor at its end.  CONTINUATION is called with the accepted string and
-must return :REDRAW or :EXIT.  Return :REDRAW while input is pending."
+must return :REDRAW or :EXIT.  COMPLETION selects TAB completion and is
+:COMMAND or :PATH.  Return :REDRAW while input is pending."
   (declare (type frame frame)
            (type string label))
   (check-type initial (or null string))
@@ -134,10 +166,13 @@ must return :REDRAW or :EXIT.  Return :REDRAW while input is pending."
     (setf (frame-prompt-state frame)
           (make-prompt-state :kind :string
                              :label label
+                             :editor (make-prompt-editor frame input (length input))
+                             :history-key (if (keywordp completion) completion label)
                              :input input
                              :cursor (length input)
                              :continuation (validate-continuation continuation)
-                             :left 0))
+                             :left 0
+                             :completion completion))
     (render-prompt frame)
     :redraw))
 
@@ -167,75 +202,14 @@ CONTINUATION is called with the accepted character downcased and must return
   (loop :for choice :in (prompt-state-choices state)
         :thereis (char= (char-downcase character) (char-downcase choice))))
 
-(defun update-prompt-input (frame state input cursor)
-  (setf (prompt-state-input state) input
-        (prompt-state-cursor state) cursor)
-  (render-prompt frame)
-  :redraw)
-
 (defun finish-prompt (frame state value)
   (let ((continuation (prompt-state-continuation state)))
+    (when (and (stringp value) (plusp (length value)))
+      (let* ((key (prompt-state-history-key state))
+             (history (cons value (remove value (gethash key (frame-prompt-history frame))
+                                          :test #'equal))))
+        (setf (gethash key (frame-prompt-history frame))
+              (subseq history 0 (min 64 (length history))))))
+    (dismiss-completions frame)
     (clear-prompt frame)
-    (let ((result (funcall continuation value)))
-      (if (eq result :exit) :exit :redraw))))
-
-(defun handle-prompt-key (frame key)
-  "Process one KEY for FRAME's active prompt and return :REDRAW or :EXIT."
-  (let ((state (frame-prompt-state frame)))
-    (ecase (prompt-state-kind state)
-      (:choice
-       (cond ((and (characterp key)
-                   (prompt-choice-allowed-p state key))
-              (finish-prompt frame state (char-downcase key)))
-             (t :redraw)))
-      (:string
-       (let ((input (prompt-state-input state))
-             (cursor (prompt-state-cursor state)))
-         (cond
-           ((and (characterp key) (graphic-char-p key))
-            (update-prompt-input
-             frame state
-             (concatenate 'string
-                          (subseq input 0 cursor)
-                          (string key)
-                          (subseq input cursor))
-             (1+ cursor)))
-           ((eq key :backspace)
-            (if (plusp cursor)
-                (update-prompt-input
-                 frame state
-                 (concatenate 'string
-                              (subseq input 0 (1- cursor))
-                              (subseq input cursor))
-                 (1- cursor))
-                :redraw))
-           ((eq key :delete)
-            (if (< cursor (length input))
-                (update-prompt-input
-                 frame state
-                 (concatenate 'string
-                              (subseq input 0 cursor)
-                              (subseq input (1+ cursor)))
-                 cursor)
-                :redraw))
-           ((or (eq key :left) (equal key '(:control #\b)))
-            (when (plusp cursor)
-              (setf (prompt-state-cursor state) (1- cursor))
-              (render-prompt frame))
-            :redraw)
-           ((or (eq key :right) (equal key '(:control #\f)))
-            (when (< cursor (length input))
-              (setf (prompt-state-cursor state) (1+ cursor))
-              (render-prompt frame))
-            :redraw)
-           ((or (eq key :home) (equal key '(:control #\a)))
-            (setf (prompt-state-cursor state) 0)
-            (render-prompt frame)
-            :redraw)
-           ((or (eq key :end) (equal key '(:control #\e)))
-            (setf (prompt-state-cursor state) (length input))
-            (render-prompt frame)
-            :redraw)
-           ((eq key :return)
-            (finish-prompt frame state (copy-seq input)))
-           (t :redraw)))))))
+    (if (eq (funcall continuation value) :exit) :exit :redraw)))

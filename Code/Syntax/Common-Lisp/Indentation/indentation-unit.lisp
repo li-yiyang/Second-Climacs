@@ -1,5 +1,13 @@
 (cl:in-package #:second-climacs-syntax-common-lisp)
 
+(defvar *wad-indentations* (make-hash-table :test #'eq))
+
+(defun wad-indentation (wad)
+  (gethash wad *wad-indentations*))
+
+(defun (setf wad-indentation) (value wad)
+  (setf (gethash wad *wad-indentations*) value))
+
 ;;; Indentation is computed only for wads that start a line.
 
 ;;; An indentation unit is a list of some sub-sequence of the child
@@ -86,11 +94,11 @@
 
 (defun assign-indentation-of-wads-in-unit (indentation-unit indentation)
   (when (wad-is-first-on-start-line-p (first indentation-unit))
-    (setf (ip:indentation (first indentation-unit)) indentation))
+    (setf (wad-indentation (first indentation-unit)) indentation))
   (loop for (wad1 wad2) on indentation-unit
         until (null wad2)
         when (wads-are-on-different-lines-p wad1 wad2)
-          do (setf (ip:indentation wad2) indentation)))
+          do (setf (wad-indentation wad2) indentation)))
 
 (defun assign-indentation-of-wads-in-units
     (indentation-units relative-indentations wad-column-number)

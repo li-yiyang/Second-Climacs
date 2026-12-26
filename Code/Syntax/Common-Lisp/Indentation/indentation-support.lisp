@@ -20,7 +20,7 @@
           ;; operator, so we do not modify its indentation.  If the
           ;; two are different, then we set the indentation to be 2
           ;; columns with respect to the start column of the wad.
-          (setf (ip:indentation first-child) (+ 2 (ip:start-column wad))))
+          (setf (wad-indentation first-child) (+ 2 (ip:start-column wad))))
         (loop for child in arguments
               for next in (rest arguments)
               when (wads-are-on-different-lines-p child next)
@@ -30,7 +30,7 @@
                 ;; we set the indentation of teh second one so that it
                 ;; aligns with the start column of the first child of
                 ;; the wad.
-                do (setf (ip:indentation child) first-child-start-column)
+                do (setf (wad-indentation child) first-child-start-column)
               do (compute-form-indentation child nil client))))))
 
 ;;; We define a form to be SIMPLE if and only if it is a proper list,
@@ -132,17 +132,29 @@
 (defun indent-line (cache cursor)
   (let* ((line-number (b:line-number cursor))
          (position (b:index cursor))
-         (wad (ip:find-wad-beginning-line cache line-number)))
-    (unless (or (null wad) (null (ip:indentation wad)))
-      (b:beginning-of-line cursor)
-      (let ((start-column (ip:start-column wad))
-            (indentation (ip:indentation wad)))
-        (loop repeat (- start-column indentation)
-              do (edit:delete-item-forward cursor))
-        (loop repeat (- indentation start-column)
-              do (edit:insert-item cursor #\Space))
-        (setf (b:index cursor)
-              (+ position (- indentation start-column)))))))
+         (*wad-indentations* (make-hash-table :test #'eq)))
+    (ip:map-wads
+     (lambda (wad)
+       (when (and (<= (ip:absolute-start-line wad) line-number)
+                  (<= line-number
+                      (+ (ip:absolute-start-line wad) (ip:height wad))))
+         (compute-form-indentation wad nil nil)))
+     cache :start-line line-number :end-line line-number)
+    (let* ((wad (ip:find-wad-beginning-line cache line-number))
+           (indentation (and wad (wad-indentation wad)))
+           (start-column (and wad (ip:start-column wad))))
+      (when (and (integerp indentation) (>= indentation 0)
+                 (integerp start-column) (>= start-column 0))
+        (b:beginning-of-line cursor)
+        (cond ((< start-column indentation)
+               (loop :repeat (- indentation start-column)
+                     :do (edit:insert-item cursor #\Space)))
+              ((> start-column indentation)
+               (loop :repeat (- start-column indentation)
+                     :do (edit:delete-item-forward cursor))))
+        (let ((new-position (+ position (- indentation start-column)))
+              (count (b:item-count (b:line cursor))))
+          (setf (b:index cursor) (max 0 (min new-position count))))))))
 
 ;;; Take a list of wads.  Use the column of the first one to align all
 ;;; the remaining ones that are on the beginning of a line.
@@ -151,7 +163,7 @@
         for wad in wads
         for next in (rest wads)
         unless (wads-are-on-different-lines-p wad next)
-          do (setf (ip:indentation wad) indentation)))
+          do (setf (wad-indentation wad) indentation)))
 
 ;;; Take a list of wads.  If the first wad is first on a line, then
 ;;; indent every wad according to INDENTATION.  If the first wad is
@@ -162,5 +174,5 @@
       (loop for wad in (cons reference-wad wads)
             for next in wads
             unless (wads-are-on-different-lines-p wad next)
-              do (setf (ip:indentation next) indentation))
+              do (setf (wad-indentation next) indentation))
       (align-with-first wads)))
