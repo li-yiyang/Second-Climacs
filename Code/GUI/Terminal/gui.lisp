@@ -12,6 +12,6 @@
       (detach-view (current-window frame)))))
 
 (defun climacs (&key (backend :native))
-  "Edit a scratch buffer in the current terminal. Use C-x C-c to quit.
-Changes are not saved; exiting a modified buffer requires confirmation."
+  "Start the terminal editor. C-x C-f opens a file, C-x C-s saves it,
+and C-x C-c offers to save or discard each modified buffer before exit."
   (term:call-with-terminal #'run-editor :backend backend))

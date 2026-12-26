@@ -2,6 +2,8 @@
   (:use
    #:common-lisp)
 
+  (:import-from #:second-climacs-base #:buffer-analyzer)
+
   (:shadow
    #:package-name #:symbol-name)
 
@@ -20,8 +22,13 @@
    #:set-common-lisp-mode
    #:view
 
+   #:eject-forward
+   #:no-buffer-analyzer
+   #:buffer-analyzer
+
    #:indent-line
 
+   #:not-in-paragraph-context
    #:fill-paragraph
 
    #:print-wad-tree

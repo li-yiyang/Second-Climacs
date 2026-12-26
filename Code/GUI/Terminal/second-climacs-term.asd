@@ -1,6 +1,7 @@
-(defsystem "second-climacs-term"
-  :description "A terminal frontend for Second Climacs."
+(defsystem "second-climacs-term/core"
+  :description "Terminal editor with Fundamental mode, without syntax dependencies."
   :depends-on ("second-climacs-base"
+               "second-climacs-command"
                "text.editor-buffer"
                #+(and sbcl unix) "sb-posix"
                #+miser "miser-term")
@@ -20,6 +21,15 @@
      (:file "view")
      (:file "line")
      (:file "decorations")
+     (:file "prompts")
      (:file "redisplay")
-     (:file "commands")))
+     (:file "commands")
+     (:file "interaction")
+     (:file "editing")
+     (:file "files")))
    (:file "gui")))
+
+(defsystem "second-climacs-term"
+  :description "Terminal editor with incremental Common Lisp mode."
+  :depends-on ("second-climacs-term/core" "second-climacs-syntax-common-lisp")
+  :components ((:file "Base/syntax")))

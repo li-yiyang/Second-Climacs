@@ -1,61 +1,74 @@
 (cl:in-package #:second-climacs-command)
 
-;;; A COMMAND consists of two parts:
+;;; A COMMAND is backend-neutral metadata for a named editor command:
 ;;;
-;;;   * A FUNCTION that is called to execute some code that may modify
-;;;     the model or the view.  This function can either be called
-;;;     directly as a normal Common Lisp function, or through the
-;;;     process of COMMAND INVOCATION.
+;;;   * NAME is a non-empty lowercase string used by command-line invocation;
+;;;   * FUNCTION is called with the invoking frontend's context followed by
+;;;     the strings acquired for PROMPTS;
+;;;   * PROMPTS is the ordered list of prompt labels for required arguments.
 ;;;
-;;;   * A list of TYPE NAMES, one for each required parameter of the
-;;;     function.
-;;;
-;;; When a command is invoked, the arguments are first acquired
-;;; according to the types.  The function is then called with those
-;;; arguments.
-;;;
-;;; In order to keep the two parts of a command together, we define a
-;;; class COMMAND to be a subclass of STANDARD-GENERIC-FUNCTION.  That
-;;; way, we can add new slots for keeping track of the list of type
-;;; names and perhaps of other information as well.
+;;; Frontends own argument acquisition and key bindings.  This system keeps
+;;; the command registry and the argument-invocation protocol so terminal and
+;;; other frontends can share command definitions without CLIM.
 
-(defclass command (standard-generic-function)
-  ((%types :initarg :types :reader types))
-  (:metaclass #.(class-name (class-of (find-class 'standard-generic-function)))))
+(defclass command ()
+  ((%name      :initarg :name      :reader command-name)
+   (%function  :initarg :function  :reader command-function)
+   (%prompts   :initarg :prompts   :reader command-prompts)))
 
-(defun split-lambda-list (lambda-list)
-  (let* ((position-or-nil (position '&optional lambda-list))
-	 (position (if (null position-or-nil)
-		       (length lambda-list)
-		       position-or-nil)))
-    (values (subseq lambda-list 0 position)
-	    (subseq lambda-list position))))
+(defun command-p (object)
+  (typep object 'command))
 
-(defun extract-lambda-lists (lambda-list)
-  (multiple-value-bind (required optional)
-      (split-lambda-list lambda-list)
-    (let ((ordinary-required
-	    (loop for req in required
-		  collect (if (symbolp req) req (first req))))
-	  (gf-optionals
-	    (if (null optional)
-		'()
-		(cons '&optional
-		      (loop for opt in (rest optional)
-			    collect (if (symbolp opt) opt (first opt)))))))
-      (values (loop for req in required
-		    collect (if (symbolp req) t (second req)))
-	      (append ordinary-required gf-optionals)
-	      (append ordinary-required optional)))))
+(defun validate-command-name (name)
+  (unless (and (stringp name)
+               (plusp (length name))
+               (string= name (string-downcase name)))
+    (error "Command name must be a non-empty lowercase string, got ~S."
+           name))
+  name)
 
-(defmacro define-command (name lambda-list &body body)
-  (multiple-value-bind (types gf-lambda-list method-lambda-list)
-      (extract-lambda-lists lambda-list)
-    `(progn (defgeneric ,name ,gf-lambda-list
-	      (:method ,method-lambda-list ,@body)
-	      (:generic-function-class command))
-	    (reinitialize-instance #',name
-				   :types ',types))))
+(defun validate-command-function (function)
+  (unless (or (functionp function)
+              (and (symbolp function) (fboundp function)))
+    (error "Command function must be a function designator, got ~S."
+           function))
+  function)
 
-(defgeneric command-pretty-name (command-name language)
-  (:method (command-name language) nil))
+(defun validate-command-prompts (prompts)
+  (unless (listp prompts)
+    (error "Command prompts must be a list of strings, got ~S." prompts))
+  (dolist (prompt prompts)
+    (unless (stringp prompt)
+      (error "Command prompt labels must be strings, got ~S." prompt)))
+  prompts)
+
+(defun make-command (name function &optional prompts)
+  "Create a command named NAME executing FUNCTION after acquiring PROMPTS."
+  (make-instance 'command
+                 :name      (validate-command-name name)
+                 :function  (validate-command-function function)
+                 :prompts   (copy-list (validate-command-prompts prompts))))
+
+(defvar *commands* (make-hash-table :test #'equal))
+
+(defun register-command (name function &optional prompts)
+  "Register FUNCTION under the lowercase string NAME with PROMPTS.
+Re-registering NAME replaces the previous definition and returns NAME."
+  (setf (gethash (validate-command-name name) *commands*)
+        (make-command name function prompts))
+  name)
+
+(defun unregister-command (name)
+  "Remove NAME from the command registry and return true when it existed."
+  (let ((present (nth-value 1 (gethash name *commands*))))
+    (remhash name *commands*)
+    present))
+
+(defun find-command (name)
+  "Return the command registered under NAME, or NIL."
+  (and (stringp name) (gethash name *commands*)))
+
+(defun command-names ()
+  "Return all registered command names in ascending order."
+  (sort (loop :for name :being :the :hash-keys :of *commands* :collect name)
+        #'string<))

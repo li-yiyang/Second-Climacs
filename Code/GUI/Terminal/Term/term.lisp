@@ -158,7 +158,8 @@ Slot Values:
 (defun environment-variable (name)
   (declare (ignorable name))
   #+sbcl (sb-ext:posix-getenv name)
-  #-sbcl nil)
+  #+miser (miser-sys:getenv name)
+  #-(or sbcl miser) nil)
 
 (defun detection-getenv (getenv name)
   (if (functionp getenv)
@@ -730,10 +731,8 @@ Parameter:
 
 (defun control-character-p (ch)
   (declare (type character ch))
-  ;; (let ((code (char-code ch)))
-  ;;   (or (< code 32) (<= 127 code 159)))
-  (or (char< ch #\Space)
-      (char<= #\Rubout ch #\Application-Program-Command)))
+  (let ((code (char-code ch)))
+    (or (< code 32) (<= 127 code 159))))
 
 (defun character-width (ch)
   (declare (type character ch))

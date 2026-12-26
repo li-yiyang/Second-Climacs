@@ -81,8 +81,11 @@ A view may return an :IMAGE line with a label and a positive placeholder height.
 ;; failed presentation or detach cannot leave an unbounded history behind.
 (defvar *previous-projections* nil)
 
+;;; Terminal views and their syntax-bearing subclasses may cache plain text
+;;; projections keyed by line content. Views with custom unkeyed or
+;;; width-dependent projections return NIL CACHE-KEY or override PROJECT-LINE.
 (defun fundamental-terminal-view-p (view)
-  (eq (class-of view) (find-class 'terminal-view)))
+  (typep view 'terminal-view))
 
 (defun previous-projections (rows same-buffer)
   (let ((table (make-hash-table :test #'equal)))

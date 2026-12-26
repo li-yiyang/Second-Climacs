@@ -3,7 +3,53 @@
 (in-package #:second-climacs-term-base)
 
 (defclass terminal-view (core:view)
-  ((%decorations :initarg :decorations :initform nil)))
+  ((%decorations :initarg :decorations :initform nil)
+   (%command-table :initform nil :accessor %view-command-table)
+   (%filepath :initform nil :accessor view-filepath)
+   ;; Content fingerprint of the file at load/save; NIL means the file was absent.
+   (%disk-version :initform nil :accessor view-disk-version)
+   (%buffer-name :initform nil :accessor view-buffer-name)
+   (%clean-time :initform 0 :accessor view-clean-time)
+   (%saved-viewport :initform nil :accessor view-saved-viewport)))
+
+(defun view-display-name (view)
+  (if (view-filepath view)
+      (file-namestring (view-filepath view))
+      (or (view-buffer-name view) "<unnamed>")))
+
+(defun view-buffer (view)
+  (c:buffer (edit:point (core:site view))))
+
+(defun view-modified-p (view)
+  "A mode switch or cursor motion is not an edit. Each buffer has one view."
+  (not (eql (view-clean-time view) (c:current-time (view-buffer view)))))
+
+(defun (setf view-modified-p) (value view)
+  (setf (view-clean-time view) (unless value (c:current-time (view-buffer view))))
+  value)
+
+(defvar *terminal-view-classes* (make-hash-table :test #'equal))
+
+(defun register-terminal-view-class (extension class)
+  "Associate EXTENSION with a terminal view class, independently of CLIM."
+  (unless (subtypep class 'terminal-view)
+    (error "Not a terminal view class: ~S" class))
+  (setf (gethash (string-downcase extension) *terminal-view-classes*) class))
+
+(defun terminal-view-class-for-pathname (path)
+  (let ((type (and path (pathname-type path))))
+    (or (and (stringp type) (gethash (string-downcase type) *terminal-view-classes*))
+        'terminal-view)))
+
+(defgeneric make-view-analyzer (class buffer)
+  (:method (class buffer)
+    (make-instance 'core:null-analyzer :buffer buffer)))
+
+(defun make-view-for-path (buffer path)
+  (let* ((class (terminal-view-class-for-pathname path))
+         (view (make-instance class :analyzer (make-view-analyzer class buffer))))
+    (setf (view-modified-p view) nil)
+    view))
 
 (defmethod core:view-name ((view terminal-view))
   "Fundamental")
@@ -17,9 +63,26 @@
   ((%terminal   :initarg :terminal :reader frame-terminal)
    (%window     :reader current-window)
    (%prefix     :initform () :type (or null hash-table) :accessor frame-prefix)
-   (%prompt     :initform nil :type (or null string) :accessor frame-prompt)
-   (%message    :initform "C-x C-c to exit" :type string :accessor frame-message)
-   (%modified-p :initform nil :type boolean :accessor frame-modified-p)))
+   (%prompt     :initform nil :type (or null string))
+   (%prompt-state :initform nil :accessor frame-prompt-state)
+   (%prompt-cursor :initform nil :type (or null (integer 0 *)) :accessor frame-prompt-cursor)
+   (%key-handler :initform nil :type (or null function) :accessor frame-key-handler)
+   (%message    :initform "C-x C-c to exit" :type string :accessor frame-message)))
+
+(defun frame-prompt (frame)
+  (slot-value frame '%prompt))
+
+(defun (setf frame-prompt) (value frame)
+  (setf (frame-prompt-state frame) nil
+        (frame-prompt-cursor frame) nil
+        (slot-value frame '%prompt) value))
+
+(defun set-rendered-prompt (frame text cursor)
+  (setf (frame-prompt-cursor frame) cursor
+        (slot-value frame '%prompt) text))
+
+(defun clear-prompt (frame)
+  (setf (frame-prompt frame) nil))
 
 (defstruct (viewport-request (:constructor make-viewport-request (top left follow-p)))
   "Stage a viewport change until presentation succeeds. All slots are required.
@@ -91,11 +154,21 @@ Slot Values:
             (window-display-generation window) nil))
     view))
 
+(defun current-view (frame)
+  (core:view (current-window frame)))
+
+(defun frame-modified-p (frame)
+  (let ((view (current-view frame)))
+    (and view (view-modified-p view))))
+
+(defun (setf frame-modified-p) (value frame)
+  (setf (view-modified-p (current-view frame)) value))
+
 (defun make-frame (terminal)
   (let* ((frame    (make-instance 'frame :terminal terminal))
          (buffer   (core:make-empty-standard-buffer))
-         (analyzer (make-instance 'core:null-analyzer :buffer buffer))
-         (view     (make-instance 'terminal-view :analyzer analyzer)))
+         (view     (make-view-for-path buffer nil)))
+    (setf (view-buffer-name view) "<unnamed>")
     (attach-view frame (current-window frame) view)
     frame))
 

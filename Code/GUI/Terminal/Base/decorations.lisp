@@ -68,6 +68,13 @@ only composed display rows, never text projection or geometry."
 (define-face :delimiter-match
   (term:make-style :foreground :bright-green :bold t :underline t))
 (define-face :secondary-cursor (term:make-style :inverse t))
+(define-face :mark (term:make-style :underline t :dim t))
+(define-face :active-mark (term:make-style :underline t :bold t))
+(define-face :other-match (term:make-style :foreground :yellow :underline t))
+
+(defgeneric editor-decorations (view lines)
+  (:documentation "Return editing overlays for the candidate viewport LINES.")
+  (:method (view lines) nil))
 
 (defun snapshot-decoration (decoration)
   (make-decoration
@@ -201,8 +208,30 @@ only composed display rows, never text projection or geometry."
                                  capabilities)))
               (funcall emit cell effective))))
 
+(defun with-eol-marker-cell (row prepared)
+  "Offer a virtual blank at EOL only for a visible mark or secondary point.
+Never change published geometry, source maps or underlying text."
+  (let ((geometry (physical-line-geometry row)))
+    (when (and geometry prepared)
+      (let ((x (- (cell-layout-width geometry) (physical-line-left row)))
+            (end (length (cell-layout-content geometry))))
+        (when (and (<= 0 x) (< x (length (physical-line-source-map row)))
+                   (some (lambda (entry)
+                           (let ((range (car entry)))
+                             (and (member (decoration-face range)
+                                          '(:secondary-cursor :mark :active-mark))
+                                  (= end (cdr (decoration-start range))))))
+                         prepared))
+          (let ((copy (copy-physical-line row)))
+            (setf (physical-line-cells copy)
+                  (concatenate 'simple-vector (physical-line-cells row)
+                               (vector (make-display-cell end (1+ end) x 1 " "))))
+            (return-from with-eol-marker-cell copy)))))
+    row))
+
 (defun compose-prepared-row (row prepared capabilities)
   (observe-composition :row)
+  (setf row (with-eol-marker-cell row prepared))
   (let ((entries (row-decoration-candidates row prepared))
         (y (physical-line-y row))
         (spans ()) (run-x nil) (run-style nil) (run-end nil) (fragments ()))

@@ -10,6 +10,7 @@
   (:export
    #:buffer
    #:standard-buffer
+   #:buffer-analyzer
    #:make-empty-standard-buffer
    #:fill-buffer-from-stream
    #:analyzer

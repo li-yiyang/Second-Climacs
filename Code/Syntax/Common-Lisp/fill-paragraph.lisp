@@ -149,7 +149,7 @@
 (defun string-wad-p (maybe-wad)
   (and (not (null maybe-wad))
        (typep maybe-wad 'ip:cst-wad)
-       (stringp (cst:raw maybe-wad))))
+       (stringp (concrete-syntax-tree:raw maybe-wad))))
 
 (defun fill-paragraph-candidate-p (maybe-wad)
   (or (comment-wad-p maybe-wad)

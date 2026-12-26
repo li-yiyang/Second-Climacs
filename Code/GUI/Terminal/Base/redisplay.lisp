@@ -153,6 +153,8 @@ than the viewport starts at the left edge; the presentation clamps its caret."
 
 ;; Keep the dimensions used by the core update chain and PRESENT identical.
 (defvar *body-size* nil)
+(defvar *decoration-lines* :all
+  "Candidate rows for viewport-bounded decoration providers during redisplay.")
 
 (defmethod core:update-window-from-view ((window window) (view terminal-view))
   "Return candidate rows, cursor and viewport. Only REDISPLAY publishes them."
@@ -168,9 +170,11 @@ than the viewport starts at the left edge; the presentation clamps its caret."
 (defun status-text (frame window)
   (declare (type frame frame)
            (type window window))
-  (let ((point (edit:point (core:site (core:view window)))))
-    (format nil "~:[-~;*~] Climacs  L~D C~D" (frame-modified-p frame)
-            (1+ (c:line-number point)) (c:index point))))
+  (let* ((view (core:view window))
+         (point (edit:point (core:site view))))
+    (format nil "~:[-~;*~] Climacs  L~D C~D  ~A (~A)" (frame-modified-p frame)
+            (1+ (c:line-number point)) (c:index point)
+            (view-display-name view) (core:view-name view))))
 
 (defun same-line-layout-p (lines cached)
   (and (= (length lines) (length cached))
@@ -195,7 +199,8 @@ than the viewport starts at the left edge; the presentation clamps its caret."
          (message  (when (or prompt (> rows 1))
                      (text-spans terminal echo 0 cols (1- rows) :normal))))
     (when prompt
-      (setf cursor (list (min (1- cols) (text-column terminal prompt (length prompt)))
+      (setf cursor (list (min (1- cols) (or (frame-prompt-cursor frame)
+                                            (text-column terminal prompt (length prompt))))
                          (1- rows))))
     (term:present terminal cols rows (append body status message) cursor (cdr *body-size*))))
 
@@ -206,11 +211,16 @@ than the viewport starts at the left edge; the presentation clamps its caret."
     (multiple-value-bind (cols rows) (term:terminal-size (frame-terminal frame))
       (when (or (zerop cols) (zerop rows))
         (return-from redisplay nil))
+      (when (frame-prompt-state frame)
+        (refresh-prompt frame cols))
       (let ((*body-size* (body-size frame cols rows)))
         (multiple-value-bind (lines cursor top left buffer buffer-time geometries follow-p)
             (core:update-window frame window)
           (let* ((terminal (frame-terminal frame))
-                 (decorations (view-decorations (core:view window)))
+                 (view (core:view window))
+                 (*decoration-lines* lines)
+                 (decorations (append (editor-decorations view lines)
+                                      (view-decorations view)))
                  (capabilities (term:terminal-capabilities terminal))
                  (generation *style-generation*)
                  (same-styles (and (eq buffer (window-buffer window))
