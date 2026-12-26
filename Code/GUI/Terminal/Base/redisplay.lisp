@@ -2,17 +2,34 @@
 
 (in-package #:second-climacs-term-base)
 
+(defun manual-viewport (window)
+  (or (window-pending-viewport window)
+      (make-viewport-request (window-top window) (window-left window) nil)))
+
 (defun scroll-by-rows (window delta)
   "Move the viewport by DELTA physical rows without moving point."
   (declare (type window window)
            (type integer delta))
-  (let* ((view  (core:view window))
+  (let* ((request (manual-viewport window))
+         (view  (core:view window))
          (point (edit:point (core:site view)))
          (count (c:line-count (c:buffer point)))
          (cols  (term:terminal-size (frame-terminal (window-frame window)))))
     (flet ((project (number) (project-line view number cols)))
-      (setf (window-follow-p window) nil
-            (window-top window)      (offset-row #'project count (window-top window) delta)))))
+      (setf (window-pending-viewport window)
+            (make-viewport-request
+             (offset-row #'project count (viewport-request-top request) delta)
+             (viewport-request-left request) nil)))))
+
+(defun scroll-by-columns (window delta)
+  "Move the viewport horizontally by DELTA columns without moving point."
+  (declare (type window window)
+           (type integer delta))
+  (let ((request (manual-viewport window)))
+    (setf (window-pending-viewport window)
+          (make-viewport-request
+           (viewport-request-top request)
+           (max 0 (+ (viewport-request-left request) delta)) nil))))
 
 (defun hit-test (frame x y)
   "Return the window, source line and item offset at screen cell X,Y, or NIL."
@@ -25,54 +42,107 @@
       (values window (logical-line-source (physical-line-logical-line row))
               (car (aref map x))))))
 
+(defun visual-position< (left right)
+  (or (< (car left) (car right))
+      (and (= (car left) (car right)) (< (cdr left) (cdr right)))))
+
 (defun follow-top (project count top target height)
   (declare (type function project)
            (type (integer 0 *) count)
            (type (cons integer integer) top target)
            (type (integer 1 *) height))
-  (cond ((>= (car top) (car target)) target)
-        ((< (car (offset-row project count top (1- height))) (car target))
+  (cond ((not (visual-position< top target)) target)
+        ((visual-position< (offset-row project count top (1- height)) target)
          (offset-row project count target (- 1 height)))
         (t top)))
+
+(defun adjust-horizontal-left (left column width cols)
+  "Keep the complete cursor cell visible when it fits in COLS.  A cell wider
+than the viewport starts at the left edge; the presentation clamps its caret."
+  (declare (type (integer 0 *) left column width cols))
+  (cond ((> width cols) column)
+        ((< column left) column)
+        ((> (+ column width) (+ left cols)) (- (+ column width) cols))
+        (t left)))
 
 (defun layout-window (window view terminal cols height)
   (declare (type window window)
            (type terminal-view view)
            (type (integer 1 *) cols height))
   (let* ((point                   (edit:point (core:site view)))
-         (count                   (c:line-count (c:buffer point)))
+         (buffer                  (c:buffer point))
+         (buffer-time             (c:current-time buffer))
+         (count                   (c:line-count buffer))
          (target                  (cons (c:line-number point) 0))
          (cache                   (make-hash-table))
-         (left                    (window-left window))
+         (request                 (window-pending-viewport window))
+         (left                    (if request (viewport-request-left request)
+                                      (window-left window)))
+         (follow-p                (if request (viewport-request-follow-p request)
+                                      (window-follow-p window)))
          (cursor                  nil)
-         (*previous-projections*  (previous-projections (window-lines window))))
+         (same-source             (eq buffer (window-buffer window)))
+         (old-rows                (and same-source (window-display-layout window)))
+         (old-geometries          (window-geometries window))
+         (geometries              (make-hash-table :test #'eql))
+         (same-buffer             (and same-source
+                                       (eql buffer-time (window-buffer-time window))))
+         (*previous-projections*  (when (fundamental-terminal-view-p view)
+                                    (previous-projections (window-lines window) same-buffer))))
     (labels ((project (number)
                (or (gethash number cache)
-                   (setf (gethash number cache) (project-line view number cols))))
+                   (setf (gethash number cache)
+                         (or (and same-buffer *previous-projections*
+                                  (gethash number *previous-projections*))
+                             (project-line view number cols)))))
+             (geometry (number line)
+               (or (gethash number geometries)
+                   (when (eq (logical-line-kind line) :text)
+                     (let* ((content (logical-line-content line))
+                            (old (and same-source (gethash number old-geometries)))
+                            (layout (if (and old
+                                             (same-line-content-p
+                                              content (cell-layout-content old)))
+                                        old
+                                        (measure-projected-line terminal line))))
+                       (setf (gethash number geometries) layout)))))
+             (point-interval ()
+               (multiple-value-bind (column cell-width)
+                   (let ((line (project (car target))))
+                     (if (eq (logical-line-kind line) :image)
+                         (values 0 1)
+                         (cell-layout-focus-interval
+                          (geometry (car target) line) (c:index point))))
+                 (values column cell-width)))
              (point-column ()
-               (let ((line (project (car target))))
-                 (cond ((eq (logical-line-kind line) :image) 0)
-                       ((logical-line-ascii-p line) (c:index point))
-                       (t (text-column terminal (logical-line-content line)
-                                       (c:index point)))))))
-      (let ((top    (offset-row #'project count (window-top window) 0))
+               (multiple-value-bind (column width)
+                   (point-interval)
+                 (declare (ignore width))
+                 column)))
+      (let ((top    (offset-row #'project count
+                               (if request (viewport-request-top request)
+                                   (window-top window)) 0))
             (column nil)
             (lines  ()))
-        (when (window-follow-p window)
-          (setf top    (follow-top #'project count top target height)
-                column (point-column)
-                left   (max 0 (min left column) (1+ (- column cols)))))
-        (loop :with previous = (when (= left (window-left window)) (window-lines window))
-              :for y :below height
+        (when follow-p
+          (multiple-value-bind (target-column width) (point-interval)
+            (setf top    (follow-top #'project count top target height)
+                  column target-column
+                  left   (adjust-horizontal-left left target-column width cols))))
+        (loop :for y :below height
               :for pos = top :then (offset-row #'project count pos 1 nil)
               :while pos
-              :do (when (equal pos target)
-                    (let ((x (- (or column (point-column)) left)))
-                      (when (<= 0 x (1- cols)) (setf cursor (list x y)))))
-                  (push (layout-row terminal (project (car pos)) (cdr pos) left cols y
-                                    (pop previous))
-                        lines))
-        (values (nreverse lines) cursor top left)))))
+              :do (let* ((line (project (car pos)))
+                         (layout (geometry (car pos) line)))
+                    (when (equal pos target)
+                      (let ((x (- (or column (point-column)) left)))
+                        (when (<= 0 x (1- cols))
+                          (setf cursor (list x y)))))
+                    (push (layout-row terminal line (cdr pos) left cols y
+                                      (and old-rows (car (gethash pos old-rows))) layout)
+                          lines)))
+        (values (nreverse lines) cursor top left buffer buffer-time
+                geometries follow-p)))))
 
 (defun body-size (frame cols rows)
   (declare (type frame frame)
@@ -102,7 +172,11 @@
     (format nil "~:[-~;*~] Climacs  L~D C~D" (frame-modified-p frame)
             (1+ (c:line-number point)) (c:index point))))
 
-(defun present-frame (frame cols rows lines cursor)
+(defun same-line-layout-p (lines cached)
+  (and (= (length lines) (length cached))
+       (every #'eq lines cached)))
+
+(defun present-frame (frame cols rows lines cursor &optional display-lines)
   (declare (type frame frame)
            (type (integer 0 *) cols rows)
            (type list lines)
@@ -110,7 +184,11 @@
   (let* ((terminal (frame-terminal frame))
          (prompt   (frame-prompt frame))
          (echo     (or prompt (frame-message frame)))
-         (body     (loop :for row :in lines :append (physical-line-spans row)))
+         (body     (if display-lines
+                       (loop :for row :in display-lines
+                             :append (display-row-spans row))
+                       (loop :for row :in lines
+                             :append (physical-line-spans row))))
          (status   (when (or (>= rows 3) (and (= rows 2) (not prompt) (zerop (length echo))))
                      (text-spans terminal (status-text frame (current-window frame))
                                  0 cols (cdr *body-size*) :inverse)))
@@ -119,7 +197,7 @@
     (when prompt
       (setf cursor (list (min (1- cols) (text-column terminal prompt (length prompt)))
                          (1- rows))))
-    (term:present terminal cols rows (append body status message) cursor)))
+    (term:present terminal cols rows (append body status message) cursor (cdr *body-size*))))
 
 (defun redisplay (frame)
   "Submit at most one frame. A stale size is retried by the next resize event."
@@ -127,14 +205,46 @@
   (let ((window (current-window frame)))
     (multiple-value-bind (cols rows) (term:terminal-size (frame-terminal frame))
       (when (or (zerop cols) (zerop rows))
-        (setf (window-lines window) ())
         (return-from redisplay nil))
       (let ((*body-size* (body-size frame cols rows)))
-        (multiple-value-bind (lines cursor top left) (core:update-window frame window)
-          (let ((result (present-frame frame cols rows lines cursor)))
-            (ecase result
-              (:ok (setf (window-lines window) lines
+        (multiple-value-bind (lines cursor top left buffer buffer-time geometries follow-p)
+            (core:update-window frame window)
+          (let* ((terminal (frame-terminal frame))
+                 (decorations (view-decorations (core:view window)))
+                 (capabilities (term:terminal-capabilities terminal))
+                 (generation *style-generation*)
+                 (same-styles (and (eq buffer (window-buffer window))
+                                   (eql generation (window-display-generation window))
+                                   (equalp decorations (window-display-decorations window))))
+                 (snapshot (if same-styles (window-display-decorations window)
+                               (snapshot-decorations decorations)))
+                 (prepared (if same-styles (window-display-prepared window)
+                               (prepare-decorations snapshot)))
+                 (previous (and same-styles
+                                (eq capabilities (window-display-capabilities window))
+                                (window-display-layout window))))
+            (multiple-value-bind (display-lines display-layout)
+                (if (and previous (same-line-layout-p lines (window-lines window)))
+                    (values (window-display-lines window) previous)
+                    (compose-frame lines prepared capabilities previous))
+              (let ((result (present-frame frame cols rows lines cursor display-lines)))
+                (ecase result
+                  (:ok
+                   ;; A prompt-only frame has no body; keep its scroll request pending.
+                   (when geometries
+                     (publish-window-follow follow-p window)
+                     (setf (window-pending-viewport window) nil
+                           (window-geometries window) geometries))
+                   (setf (window-lines window) lines
                          (window-top window)   top
-                         (window-left window)  left))
-              (:resized (setf (window-lines window) ())))
-            result))))))
+                         (window-left window)  left
+                         (window-buffer window) buffer
+                         (window-buffer-time window) buffer-time
+                         (window-display-lines window) display-lines
+                         (window-display-layout window) display-layout
+                         (window-display-prepared window) prepared
+                         (window-display-decorations window) snapshot
+                         (window-display-capabilities window) capabilities
+                         (window-display-generation window) generation))
+                  (:resized nil))
+                result))))))))

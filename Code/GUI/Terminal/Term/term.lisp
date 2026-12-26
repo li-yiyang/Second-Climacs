@@ -7,25 +7,378 @@
    #:terminal-size
    #:read-event
    #:next-cell
-   #:present))
+   #:present
+   #:style
+   #:make-style
+   #:style-equal
+   #:merge-styles
+   #:resolve-style
+   #:style-sgr
+   #:terminal-capabilities
+   #:make-terminal-capabilities
+   #:detect-terminal-capabilities
+   #:terminal-capabilities-color-depth))
 
 (in-package #:term)
 
 (defstruct (screen (:constructor make-screen
-                       (cols lines cursor-x cursor-y cursorp)))
-  "Cached terminal screen contents.
+                       (cols lines cursor-x cursor-y cursorp &optional capabilities)))
+  "Cached terminal screen contents. MAKE-SCREEN requires the first five
+positional arguments; CAPABILITIES defaults to NIL.
 
 Slot Values:
 + COLS: number of columns in the painted frame;
 + LINES: SIMPLE-VECTOR of cached row snapshots, indexed by screen row;
 + CURSOR-X: last painted cursor X position, valid when CURSORP is true;
 + CURSOR-Y: last painted cursor Y position, valid when CURSORP is true;
-+ CURSORP: true when the cursor is shown at (CURSOR-X, CURSOR-Y)."
++ CURSORP: true when the cursor is shown at (CURSOR-X, CURSOR-Y);
++ CAPABILITIES: terminal-capabilities used for painting, or NIL if unspecified."
   (cols     0              :type (integer 0 *))
   (lines    (make-array 0) :type simple-vector)
   (cursor-x 0              :type (integer 0 *))
   (cursor-y 0              :type (integer 0 *))
-  (cursorp  nil            :type boolean))
+  (cursorp  nil            :type boolean)
+  (capabilities nil))
+
+;;;; Styles and terminal capabilities
+
+(defstruct (style (:constructor %make-style
+                       (foreground background bold dim underline inverse)))
+  "Immutable semantic text attributes.  NIL means unspecified in a face,
+T enables emphasis and :OFF explicitly clears an inherited attribute.
+
+Slot Values:
++ FOREGROUND: color keyword or packed #xRRGGBB (default NIL, inherit);
++ BACKGROUND: color keyword or packed #xRRGGBB (default NIL, inherit);
++ BOLD: bold emphasis (default NIL, inherit);
++ DIM: reduced intensity (default NIL, inherit);
++ UNDERLINE: underline emphasis (default NIL, inherit);
++ INVERSE: reverse video (default NIL, inherit)."
+  (foreground nil :read-only t)
+  (background nil :read-only t)
+  (bold       nil :type (member nil t :off) :read-only t)
+  (dim        nil :type (member nil t :off) :read-only t)
+  (underline  nil :type (member nil t :off) :read-only t)
+  (inverse    nil :type (member nil t :off) :read-only t))
+
+(defun canonical-color (color)
+  (etypecase color
+    ((or null keyword (unsigned-byte 24)) color)
+    (cons
+     (destructuring-bind (red green blue) color
+       (check-type red   (unsigned-byte 8))
+       (check-type green (unsigned-byte 8))
+       (check-type blue  (unsigned-byte 8))
+       (logior (ash red 16) (ash green 8) blue)))))
+
+(defun make-style (&key foreground background bold dim underline inverse)
+  (%make-style (canonical-color foreground)
+               (canonical-color background)
+               bold dim underline inverse))
+
+(defparameter +style-normal+    (make-style))
+(defparameter +style-inverse+   (make-style :inverse   t))
+(defparameter +style-dim+       (make-style :dim       t))
+(defparameter +style-bold+      (make-style :bold      t))
+(defparameter +style-underline+ (make-style :underline t))
+
+(defun normalize-style (style)
+  (etypecase style
+    (style style)
+    (keyword
+     (case style
+       (:normal    +style-normal+)
+       (:inverse   +style-inverse+)
+       (:dim       +style-dim+)
+       (:bold      +style-bold+)
+       (:underline +style-underline+)
+       (otherwise (error "Unknown terminal style ~S." style))))))
+
+(defun style-equal (left right)
+  (equalp (normalize-style left) (normalize-style right)))
+
+(defun overlay-value (base value preserve-off)
+  (cond ((null value) base)
+        ((and (not preserve-off) (eq value :off)) nil)
+        (t value)))
+
+(defun merge-styles (base overlay &key preserve-off)
+  "Merge OVERLAY onto BASE attribute-wise; NIL inherits, :OFF clears.
+PRESERVE-OFF keeps explicit clears in an intermediate stack of overlays."
+  (let ((base    (normalize-style base))
+        (overlay (normalize-style overlay)))
+    (make-style
+     :foreground (overlay-value (style-foreground base)
+                                (style-foreground overlay)
+                                preserve-off)
+     :background (overlay-value (style-background base)
+                                (style-background overlay)
+                                preserve-off)
+     :bold       (overlay-value (style-bold base)
+                                (style-bold overlay)
+                                preserve-off)
+     :dim        (overlay-value (style-dim base)
+                                (style-dim overlay)
+                                preserve-off)
+     :underline  (overlay-value (style-underline base)
+                                (style-underline overlay)
+                                preserve-off)
+     :inverse    (overlay-value (style-inverse base)
+                                (style-inverse overlay)
+                                preserve-off))))
+
+(defstruct (terminal-capabilities
+            (:constructor make-terminal-capabilities
+                (&key (color-depth :term-16-color) (bold t) (dim t)
+                      (underline t) (inverse t) (scroll-region t))))
+  "Immutable output features used for style resolution and SGR encoding.
+
+Slot Values:
++ COLOR-DEPTH:
+  + :TERM-TRUECOLOR (default)
+  + :TERM-256-COLOR
+  + :TERM-16-COLOR
+  + :TERM-8-COLOR
+  + :TERM-NOCOLOR
++ BOLD: whether bold is supported (default T);
++ DIM: whether reduced intensity is supported (default T);
++ UNDERLINE: whether underline is supported (default T);
++ INVERSE: whether reverse video is supported (default T);
++ SCROLL-REGION: whether DECSTBM and SU/SD are supported (default T)."
+  (color-depth   :term-truecolor
+                 :type (member :term-truecolor :term-256-color
+                               :term-16-color :term-8-color :term-nocolor)
+                 :read-only t)
+  (bold          t   :type boolean :read-only t)
+  (dim           t   :type boolean :read-only t)
+  (underline     t   :type boolean :read-only t)
+  (inverse       t   :type boolean :read-only t)
+  (scroll-region t   :type boolean :read-only t))
+
+(defun environment-variable (name)
+  (declare (ignorable name))
+  #+sbcl (sb-ext:posix-getenv name)
+  #-sbcl nil)
+
+(defun detection-getenv (getenv name)
+  (if (functionp getenv)
+      (funcall getenv name)
+      (loop :for (key value) :on getenv :by #'cddr
+            :when (string= key name) :return value)))
+
+(defun detect-terminal-capabilities
+    (&optional (getenv #'environment-variable))
+  (let* ((no-color (detection-getenv getenv "NO_COLOR"))
+         (colorterm (or (detection-getenv getenv "COLORTERM") ""))
+         (term-name (or (detection-getenv getenv "TERM") ""))
+         (term-up (string-upcase term-name))
+         (color-up (string-upcase colorterm))
+         (dumb (string= term-up "DUMB"))
+         (depth
+           (cond ((and (stringp no-color)
+                       (plusp (length no-color)))
+                  :term-nocolor)
+                 (dumb :term-nocolor)
+                 ((or (search "TRUECOLOR" color-up)
+                      (search "24BIT" color-up)
+                      (search "DIRECT" term-up))
+                  :term-truecolor)
+                 ((search "256COLOR" term-up) :term-256-color)
+                 (t :term-16-color))))
+    (make-terminal-capabilities
+     :color-depth depth
+     :bold (not dumb) :dim (not dumb)
+     :underline (not dumb) :inverse (not dumb)
+     :scroll-region
+     (and (not dumb)
+          (or (some (lambda (name) (not (null (search name term-up))))
+                    '("XTERM" "SCREEN" "TMUX" "RXVT" "ALACRITTY" "KITTY"
+                      "WEZTERM" "FOOT" "EAT" "DIRECT" "LINUX"))
+              (some (lambda (name) (not (null (search name color-up))))
+                    '("TRUECOLOR" "24BIT")))))))
+
+(defparameter *default-capabilities* (make-terminal-capabilities))
+
+(defun resolve-style (style capabilities)
+  "Drop unsupported attributes, reusing immutable styles when possible."
+  (let* ((style     (normalize-style style))
+         (caps      (if (terminal-capabilities-p capabilities)
+                        capabilities
+                        *default-capabilities*))
+         (colorp    (not (eq (terminal-capabilities-color-depth caps)
+                             :term-nocolor)))
+         (fg        (and colorp (style-foreground style)))
+         (bg        (and colorp (style-background style)))
+         (bold      (and (terminal-capabilities-bold caps)
+                         (eq (style-bold style) t)))
+         (dim       (and (terminal-capabilities-dim caps)
+                         (eq (style-dim style) t)))
+         (underline (and (terminal-capabilities-underline caps)
+                         (eq (style-underline style) t)))
+         (inverse   (and (terminal-capabilities-inverse caps)
+                         (eq (style-inverse style) t))))
+    (if (and (eql fg        (style-foreground style))
+             (eql bg        (style-background style))
+             (eq  bold      (style-bold       style))
+             (eq  dim       (style-dim        style))
+             (eq  underline (style-underline  style))
+             (eq  inverse   (style-inverse    style)))
+        style
+        (%make-style fg bg bold dim underline inverse))))
+
+(defparameter *color-palette*
+  '((:black          #x000000 0  30 40)
+    (:red            #xcd3131 1  31 41)
+    (:green          #x0dbc79 2  32 42)
+    (:yellow         #xe5e510 3  33 43)
+    (:blue           #x2472c8 4  34 44)
+    (:magenta        #xbc3fbc 5  35 45)
+    (:cyan           #x11a8cd 6  36 46)
+    (:white          #xe5e5e5 7  37 47)
+    (:bright-black   #x666666 8  90 100)
+    (:bright-red     #xf14c4c 9  91 101)
+    (:bright-green   #x23d18b 10 92 102)
+    (:bright-yellow  #xf5f543 11 93 103)
+    (:bright-blue    #x3b8eea 12 94 104)
+    (:bright-magenta #xd670d6 13 95 105)
+    (:bright-cyan    #x29b8db 14 96 106)
+    (:bright-white   #xffffff 15 97 107)))
+
+(defparameter *palette-indices*
+  (let ((table (make-hash-table :test #'eq)))
+    (loop :for (name nil index) :in *color-palette*
+          :do (setf (gethash name table) index))
+    table))
+
+(defun palette-channel (shift)
+  (map 'simple-vector
+       (lambda (entry) (ldb (byte 8 shift) (second entry)))
+       *color-palette*))
+
+(defparameter *palette-red*   (palette-channel 16))
+(defparameter *palette-green* (palette-channel 8))
+(defparameter *palette-blue*  (palette-channel 0))
+(defparameter *palette-foreground*
+  (map 'simple-vector #'fourth *color-palette*))
+(defparameter *palette-background*
+  (map 'simple-vector #'fifth  *color-palette*))
+
+(defun color-components (color)
+  (if (integerp color)
+      (values (ldb (byte 8 16) color)
+              (ldb (byte 8 8)  color)
+              (ldb (byte 8 0)  color)
+              t)
+      (let ((i (gethash color *palette-indices*)))
+        (if i
+            (values (svref *palette-red*   i)
+                    (svref *palette-green* i)
+                    (svref *palette-blue*  i)
+                    t)
+            (values 0 0 0 nil)))))
+
+(defun closest-palette-index (r g b)
+  (declare (type (unsigned-byte 8) r g b))
+  (let ((best     0)
+        (distance most-positive-fixnum)
+        (reds     *palette-red*)
+        (greens   *palette-green*)
+        (blues    *palette-blue*))
+    (declare (type (simple-vector 16) reds greens blues))
+    (dotimes (i 16 best)
+      (let* ((dr (- r (the (unsigned-byte 8) (svref reds   i))))
+             (dg (- g (the (unsigned-byte 8) (svref greens i))))
+             (db (- b (the (unsigned-byte 8) (svref blues  i))))
+             (d  (+ (* dr dr) (* dg dg) (* db db))))
+        (when (< d distance) (setf distance d best i))))))
+
+(defun palette-16-code (color background-p)
+  (let ((index (if (integerp color)
+                   (closest-palette-index
+                    (ldb (byte 8 16) color)
+                    (ldb (byte 8 8)  color)
+                    (ldb (byte 8 0)  color))
+                   (gethash color *palette-indices*))))
+    (if index
+        (svref (if background-p
+                   *palette-background*
+                   *palette-foreground*)
+               index)
+        0)))
+
+(defun palette-8-code (color background-p)
+  (let ((code (palette-16-code color background-p)))
+    (if (>= code 90) (- code 60) code)))
+
+(defun nearest-cube-level (value)
+  (let ((best     0)
+        (distance most-positive-fixnum))
+    (loop :for level :in '(0 95 135 175 215 255)
+          :for index :from 0
+          :when (< (abs (- value level)) distance)
+            :do (setf best index distance (abs (- value level))))
+    best))
+
+(defparameter *cube-levels*
+  (let ((levels (make-array 256)))
+    (dotimes (i 256 levels)
+      (setf (svref levels i) (nearest-cube-level i)))))
+
+(defun palette-256-index (color)
+  (if (integerp color)
+      (values (+ 16 (* 36 (svref *cube-levels* (ldb (byte 8 16) color)))
+                 (* 6 (svref *cube-levels* (ldb (byte 8 8) color)))
+                 (svref *cube-levels* (ldb (byte 8 0) color))) t)
+      (gethash color *palette-indices* 0)))
+
+;; SGR parameters are all bytes. Include their separator in the cached text.
+(defparameter *sgr-parameters*
+  (let ((parameters (make-array 256)))
+    (dotimes (i 256 parameters)
+      (setf (svref parameters i) (format nil ";~D" i)))))
+
+(defun style-sgr (style capabilities)
+  "Return a reset-plus-attributes SGR sequence for STYLE."
+  (let* ((capabilities (if (terminal-capabilities-p capabilities)
+                           capabilities *default-capabilities*))
+         (style (resolve-style style capabilities))
+         (depth (terminal-capabilities-color-depth capabilities)))
+    (with-output-to-string (out)
+      (write-char #\Esc out)
+      (write-string "[0" out)
+      (labels ((parameter (n) (write-string (svref *sgr-parameters* n) out))
+               (color (value background-p)
+                 (when value
+                   (case depth
+                     (:term-truecolor
+                      (multiple-value-bind (r g b validp)
+                          (color-components value)
+                        (when validp
+                          (parameter (if background-p 48 38))
+                          (parameter 2)
+                          (parameter r)
+                          (parameter g)
+                          (parameter b))))
+                     (:term-256-color
+                      (multiple-value-bind (index validp)
+                          (palette-256-index value)
+                        (when validp
+                          (parameter (if background-p 48 38))
+                          (parameter 5)
+                          (parameter index))))
+                     ((:term-8-color :term-16-color)
+                      (let ((code (if (eq depth :term-8-color)
+                                      (palette-8-code  value background-p)
+                                      (palette-16-code value background-p))))
+                        (when (plusp code)
+                          (parameter code))))))))
+        (when (style-bold      style) (parameter 1))
+        (when (style-dim       style) (parameter 2))
+        (when (style-underline style) (parameter 4))
+        (when (style-inverse   style) (parameter 7))
+        (color (style-foreground style) nil)
+        (color (style-background style) t))
+      (write-char #\m out))))
 
 ;; INPUT precedes TERMINAL so the terminal slot can name its type.
 (defconstant +resize-interval+ (ceiling internal-time-units-per-second 10))
@@ -71,19 +424,22 @@ Slot Values:
 
 Slot Values:
 + DIMENSIONS: function returning (VALUES COLS ROWS), or NIL before setup;
-+ READER: function reading timed bytes into a buffer;
-+ WRITER: function writing one output string to the terminal;
++ READER: function reading timed bytes into a buffer (default NIL);
++ WRITER: function writing one output string to the terminal (default NIL);
 + INPUT: incremental INPUT decoder state, or NIL before the first read;
-+ COLS: last acknowledged column count, or NIL while a resize is pending;
-+ ROWS: last acknowledged row count, or NIL while a resize is pending;
-+ SCREEN: last successfully presented SCREEN cache, or NIL when invalid."
++ COLS: last acknowledged column count, NIL initially and while resize is pending;
++ ROWS: last acknowledged row count, initially NIL; only COLS is cleared on resize;
++ SCREEN: last successfully presented SCREEN cache, or NIL when invalid;
++ CAPABILITIES: TERMINAL-CAPABILITIES, defaulting to DETECT-TERMINAL-CAPABILITIES."
   (dimensions nil :type (or null function))
   (reader     nil :type (or null function))
   (writer     nil :type (or null function))
   (input      nil :type (or null input))
   (cols       nil :type (or null (integer 0 *)))
   (rows       nil :type (or null (integer 0 *)))
-  (screen     nil :type (or null screen)))
+  (screen     nil :type (or null screen))
+  (capabilities (detect-terminal-capabilities)
+                :type terminal-capabilities))
 
 (defgeneric call-with-native-driver (backend function)
   (:documentation
@@ -152,8 +508,6 @@ Parameter:
                +leave-screen+
                +paint-prefix+
                +reset-style+
-               +style-inverse+
-               +style-dim+
                +hide-cursor+
                +show-cursor+
                +enable-wrap+
@@ -163,13 +517,12 @@ Parameter:
 (defparameter +leave-screen+  (controls "[0m" "[?7h" "[?1049l" "[?25h"))
 (defparameter +paint-prefix+  (controls "[?25l" "[?7l" "[0m"))
 (defparameter +reset-style+   (controls "[0m"))
-(defparameter +style-inverse+ (controls "[0;7m"))
-(defparameter +style-dim+     (controls "[0;2m"))
 (defparameter +hide-cursor+   (controls "[?25l"))
 (defparameter +show-cursor+   (controls "[?25h"))
 (defparameter +enable-wrap+   (controls "[?7h"))
 (defparameter +clear-screen+  (controls "[2J"))
 (defparameter +clear-line+    (controls "[2K"))
+(defparameter +erase-tail+    (controls "[K"))
 
 (defvar *active-terminal* nil)
 
@@ -402,29 +755,72 @@ Parameter:
        #+sbcl (plusp (sb-unicode:combining-class ch))
        #+miser (miser-term:combining-char-p ch)))
 
+(defun emoji-modifier-p (code)
+  (<= #x1f3fb code #x1f3ff))
+
+(defun emoji-base-p (code)
+  ;; Common pictographs and symbols, not a full grapheme-break table.
+  (or (and (<= #x1f000 code #x1faff) (not (emoji-modifier-p code)))
+      (<= #x2600 code #x27bf)))
+
+(defun keycap-base-p (code)
+  (or (<= #x30 code #x39) (= code #x23) (= code #x2a)))
+
+(defun display-cell-end (text start)
+  "Return the exclusive cluster boundary and display width, or zero for an invalid base."
+  (let* ((base               (char text start))
+         (code               (char-code base))
+         (end                (1+ start))
+         (width              (character-width base))
+         (emoji-presentation (emoji-base-p  code))
+         (keycap-base        (keycap-base-p code))
+         (wide-p             nil))
+    (when (or (zerop width)
+              (control-character-p base)
+              (emoji-modifier-p code)
+              (member code '(#x200d #xfe0e #xfe0f #x20e3)))
+      (return-from display-cell-end (values end 0)))
+    (loop :while (< end (length text))
+          :for ch := (char text end)
+          :for next := (char-code ch)
+          :do (cond ((< next #x300) (return))
+                    ((or (combining-mark-p ch)
+                         (and (= next #x20e3)
+                              (or keycap-base emoji-presentation)))
+                     (when (= next #x20e3) (setf wide-p t))
+                     (incf end))
+                    ((<= #xfe0e next #xfe0f)
+                     (when (and (= next #xfe0f)
+                                (or emoji-presentation keycap-base))
+                       (setf wide-p t))
+                     (incf end))
+                    ((and (emoji-modifier-p next)
+                          emoji-presentation)
+                     (setf wide-p t)
+                     (incf end))
+                    ((and (= next #x200d)
+                          emoji-presentation
+                          (< (1+ end) (length text))
+                          (emoji-base-p (char-code (char text (1+ end)))))
+                     (setf wide-p t)
+                     (incf end 2))
+                    (t (return))))
+    (values end (if wide-p (max width 2) width))))
+
 (defun next-cell (terminal text start column tab-width)
-  "Return the next source index, printable text and width at absolute COLUMN.
-Keep combining marks with their base so clipping cannot orphan a mark."
+  "Return the next source index, printable cluster and width at absolute COLUMN."
   (declare (ignore terminal)
            (type string text)
            (type (integer 0 *) start column)
            (type (integer 1 *) tab-width))
-  (let ((ch  (char text start))
-        (end (1+ start)))
-    (cond ((char= ch #\Tab)
-           (let ((width (- tab-width (mod column tab-width))))
-             (values end (make-string width :initial-element #\Space) width)))
-          ((control-character-p ch) (values end "?" 1))
-          (t
-           (loop :while (and (< end (length text))
-                             (combining-mark-p (char text end)))
-                 :do (incf end))
-           (let ((width (character-width ch)))
-             (if (zerop width)
-                 (values end "?" 1)
-                 (values end (subseq text start end) width)))))))
+  (if (char= (char text start) #\Tab)
+      (let ((width (- tab-width (mod column tab-width))))
+        (values (1+ start) (make-string width :initial-element #\Space) width))
+      (multiple-value-bind (end width) (display-cell-end text start)
+        (if (zerop width)
+            (values end "?" 1)
+            (values end (subseq text start end) width)))))
 
-
 ;;;; Screen
 
 (defun move-to (stream x y cols rows)
@@ -437,20 +833,29 @@ Keep combining marks with their base so clipping cannot orphan a mark."
 
 (defun span-width (text)
   (declare (type string text))
-  (loop :with width := 0
-        :for ch :across text
-        :for n := (character-width ch)
-        :do (when (or (control-character-p ch)
-                      (and (zerop n) (or (zerop width) (not (combining-mark-p ch)))))
-              (error "Invalid character in display span: ~S" ch))
-            (incf width n)
+  (loop :with width := 0 :with i := 0
+        :while (< i (length text))
+        :do (multiple-value-bind (end n) (display-cell-end text i)
+              (when (zerop n)
+                (error "Invalid character in display span: ~S" (char text i)))
+              (incf width n)
+              (setf i end))
         :finally (return width)))
 
+(defun display-span-equal (left right &optional ignore-y)
+  (and (= (first left) (first right))
+       (or ignore-y (= (second left) (second right)))
+       (string= (third left) (third right))
+       (or (eq (fourth left) (fourth right))
+           (style-equal (fourth left) (fourth right)))))
+
 (defun update-lines (lines spans)
-  "Snapshot changed rows and return their indices, including newly empty rows."
+  "Return changed indices (including newly empty rows) and, on change, a
+shallow copy of the previous row vector. Never mutate the old spans."
   (declare (type simple-vector lines)
            (type list spans))
-  (let ((changed ()))
+  (let ((changed ())
+        (old     nil))
     (loop :for y :below (length lines)
           :for cached := (aref lines y)
           :do (let ((p    spans)
@@ -458,12 +863,12 @@ Keep combining marks with their base so clipping cannot orphan a mark."
                     (same t))
                 (declare (type list p c)
                          (type boolean same))
-                ;; Compare against the cached row without allocating a temporary
-                ;; row list when the row is unchanged.
+                ;; Compare against the cached row without allocating
+                ;; a temporary row list when the row is unchanged.
                 (loop :while (and p (eql (second (first p)) y))
                       :do (let ((span (first p)))
                             (when same
-                              (if (and c (equal span (first c)))
+                              (if (and c (display-span-equal span (first c)))
                                   (setf c (rest c))
                                   (setf same nil)))
                             (setf p (rest p))))
@@ -472,65 +877,178 @@ Keep combining marks with their base so clipping cannot orphan a mark."
                     (let ((snapshot
                             (loop :for q :on spans
                                   :until (eq q p)
-                                  :collect (destructuring-bind (x y text style)
+                                  :collect (destructuring-bind
+                                               (x y text style)
                                                (first q)
                                              (list x y (copy-seq text) style)))))
+                      (unless old (setf old (copy-seq lines)))
                       (push y changed)
                       (setf (aref lines y) snapshot
                             spans            p)))))
     (when spans (error "Unordered or out-of-bounds display rows."))
-    (nreverse changed)))
+    (values (nreverse changed) old)))
 
-(defun draw-row (stream cols rows spans)
+(defun draw-row (stream cols rows spans &optional capabilities
+                                        (sgr-cache (make-hash-table :test #'equalp))
+                                        initial-row-at-column-zero)
   (declare (type stream stream)
            (type (integer 0 *) cols rows)
            (type list spans))
-  (let ((right   0)
-        (current :normal))
+  (let ((right 0)
+        (previous-y initial-row-at-column-zero)
+        (current (normalize-style :normal))
+        (capabilities (or capabilities *default-capabilities*)))
     (loop :for (x y text style) :in spans
-          :do (when (< x right) (error "Unordered or overlapping display spans."))
-              (setf right (+ x (span-width text)))
+          :do (when (< x right)
+                (error "Unordered or overlapping display spans."))
+              (unless (and (eql previous-y y)
+                           (= right x)
+                           (< x cols))
+                (move-to stream x y cols rows))
+              (setf previous-y y right (+ x (span-width text)))
               (when (> right cols) (error "Display span exceeds screen width."))
-              (move-to stream x y cols rows)
-              (unless (eq style current)
-                (write-string (ecase style
-                                (:normal  +reset-style+)
-                                (:inverse +style-inverse+)
-                                (:dim     +style-dim+))
-                              stream)
-                (setf current style))
+              (let ((style (normalize-style style)))
+                (unless (or (eq style current) (equalp style current))
+                  (write-string (or (gethash style sgr-cache)
+                                    (setf (gethash style sgr-cache)
+                                          (style-sgr style capabilities)))
+                                stream)
+                  (setf current style)))
               (write-string text stream))
     ;; Erase the next row with normal attributes even after an inverse span.
-    (unless (eq current :normal) (write-string +reset-style+ stream))))
+    (unless (style-equal current (normalize-style :normal))
+      (write-string +reset-style+ stream))))
 
-(defun draw-screen (stream screen spans cursor full-p)
+(defun sparse-row-difference (old new)
+  "Compare contiguous spans in lockstep at complete cell boundaries.
+Return changed spans, an optional erase-to-end column, and success. Leave
+misaligned wide cells, gaps and empty spans to the validating full-row path."
+  (let ((i 0) (j 0) (x 0) (same-style nil) (start nil) (start-index 0) (start-x 0)
+        (finish nil) (finish-index 0))
+    (flet ((mismatch-at (end)
+             (unless start (setf start new start-index j start-x x))
+             (setf finish new finish-index end)))
+      (loop :while (and old new)
+            :for left = (third (first old)) :for right = (third (first new))
+            :do (when (or (and (zerop i) (/= x (first (first old))))
+                          (and (zerop j) (/= x (first (first new))))
+                          (zerop (length left)) (zerop (length right)))
+                  (return-from sparse-row-difference nil))
+                (when (or (zerop i) (zerop j))
+                  (setf same-style (style-equal (normalize-style (fourth (first old)))
+                                                (normalize-style (fourth (first new))))))
+                (multiple-value-bind (next-i width) (display-cell-end left i)
+                  (multiple-value-bind (next-j new-width) (display-cell-end right j)
+                    (unless (= width new-width) (return-from sparse-row-difference nil))
+                    (unless (and same-style
+                                 (string= left right :start1 i :end1 next-i
+                                                    :start2 j :end2 next-j))
+                      (mismatch-at next-j))
+                    (incf x width)
+                    (setf i next-i j next-j)))
+                (when (= i (length left)) (pop old) (setf i 0))
+                (when (= j (length right)) (pop new) (setf j 0)))
+      ;; A longer new row has no aligned suffix. DRAW-ROW validates the tail.
+      (when new
+        (when (and (zerop j) (/= x (first (first new))))
+          (return-from sparse-row-difference nil))
+        (mismatch-at nil)
+        (setf finish nil))
+      (values (loop :for tail :on start
+                    :for (column y text style) = (first tail)
+                    :for firstp = (eq tail start)
+                    :collect (list (if firstp start-x column) y
+                                   (subseq text (if firstp start-index 0)
+                                           (when (eq tail finish) finish-index))
+                                   style)
+                    :until (eq tail finish))
+              (and old x) t))))
+
+(defun shifted-row-equal (left right)
+  ;; The snapshot retains absolute Y for drawing; ignore only that coordinate.
+  (loop :while (and left right)
+        :do (unless (display-span-equal (pop left) (pop right) t)
+              (return nil))
+        :finally (return (not (or left right)))))
+
+(defun body-scroll (old lines height changed)
+  "Find a shift that saves row writes. Positive shifts scroll upward."
+  (let ((best 0) (cost (count-if (lambda (y) (< y height)) changed)))
+    ;; Entering rows cost at most one write each. Bound the search to small
+    ;; streaming shifts rather than doing quadratic work on tall terminals.
+    (loop :for n :from 1 :to (min 16 (1- height)) :while (< n cost)
+          :do (dolist (delta (list n (- n)))
+                (let ((writes n))
+                  (loop :for y :from (max 0 (- delta)) :below (min height (- height delta))
+                        :while (< writes cost)
+                        :unless (shifted-row-equal (aref old (+ y delta)) (aref lines y))
+                          :do (incf writes))
+                  (when (< writes cost) (setf best delta cost writes)))))
+    best))
+
+(defun scroll-body (stream old lines height delta)
+  "Scroll the body and align OLD with the resulting terminal contents."
+  (format stream "~C[1;~Dr~C[~D~C~C[r" #\Esc height #\Esc (abs delta)
+          (if (plusp delta) #\S #\T) #\Esc)
+  (if (plusp delta)
+      (progn (replace old old :start2 delta :end2 height)
+             (fill old nil :start (- height delta) :end height))
+      (progn (replace old old :start1 (- delta) :end1 height)
+             (fill old nil :end (- delta))))
+  (loop :for y :below (length lines)
+        :unless (shifted-row-equal (aref old y) (aref lines y)) :collect y))
+
+(defun draw-screen (stream screen spans cursor full-p &optional capabilities body-height)
   (declare (type stream stream)
            (type screen screen)
            (type list spans)
            (type (or null cons) cursor)
            (type boolean full-p))
-  (let* ((cols    (screen-cols screen))
-         (lines   (screen-lines screen))
-         (rows    (length lines))
-         (changed (update-lines lines spans))
-         (repaint (or full-p changed)))
-    (declare (type (integer 0 *) cols rows)
-             (type simple-vector lines))
-    (when repaint
-      ;; Disable autowrap when painting the last column, including the last row.
-      (write-string +paint-prefix+ stream)
-      (when full-p (write-string +clear-screen+ stream))
-      (dolist (y changed)
-        ;; Clear entire dirty rows so wide glyphs, gaps and old tails disappear.
-        (unless full-p
-          (move-to stream 0 y cols rows)
-          (write-string +clear-line+ stream))
-        (draw-row stream cols rows (aref lines y)))
-      (write-string +enable-wrap+ stream))
+  (let* ((capabilities (or capabilities
+                           (screen-capabilities screen)
+                           *default-capabilities*))
+         (cols         (screen-cols screen))
+         (lines        (screen-lines screen))
+         (rows         (length lines))
+         (repaint      full-p))
+    (multiple-value-bind (changed old) (update-lines lines spans)
+      (when (or full-p changed)
+        (setf repaint t)
+        (write-string +paint-prefix+ stream)
+        (cond (full-p (write-string +clear-screen+ stream))
+              ((and (terminal-capabilities-scroll-region capabilities)
+                    (integerp body-height)
+                    (<= 2 body-height rows))
+               (let ((delta (body-scroll old lines body-height changed)))
+                 (unless (zerop delta)
+                   (setf changed (scroll-body stream old lines body-height delta))))))
+        ;; A draw uses one immutable capability set; never retain codes across draws.
+        (loop :with sgr-cache := (make-hash-table :test #'equalp)
+              :with count := (length changed)
+              :with sparse := (and (not full-p)
+                                   (<= count 4)
+                                   (or (= count 1) (< count rows)))
+              :for y :in changed
+              :for row := (aref lines y)
+              :do (multiple-value-bind (patch erase-x patched)
+                      (when (and sparse (aref old y))
+                        (sparse-row-difference (aref old y) row))
+                    (cond (patched
+                           (draw-row stream cols rows patch capabilities sgr-cache)
+                           (when erase-x
+                             (move-to stream erase-x y cols rows)
+                             (write-string +erase-tail+ stream)))
+                          ((or full-p (null (aref old y)))
+                           (draw-row stream cols rows row capabilities sgr-cache))
+                          (t
+                           (move-to stream 0 y cols rows)
+                           (write-string +clear-line+ stream)
+                           (draw-row stream cols rows row capabilities sgr-cache y)))))
+        (write-string +enable-wrap+ stream)))
     (let ((cursor-changed
             (if cursor
                 (or (not (screen-cursorp screen))
-                    (not (eql (first cursor) (screen-cursor-x screen)))
+                    (not (eql (first  cursor) (screen-cursor-x screen)))
                     (not (eql (second cursor) (screen-cursor-y screen))))
                 (screen-cursorp screen))))
       (when (or repaint cursor-changed)
@@ -546,9 +1064,10 @@ Keep combining marks with their base so clipping cannot orphan a mark."
                   (screen-cursor-y screen) 0
                   (screen-cursorp  screen) nil))))))
 
-(defun present (terminal cols rows spans cursor)
+(defun present (terminal cols rows spans cursor &optional body-height)
   "Submit ordered (X Y TEXT STYLE) spans and an optional (X Y) cursor as a full frame.
-Paint only changed rows unless the screen is invalid.
+Paint only changed rows unless the screen is invalid. BODY-HEIGHT opts the
+top rows into region scrolling; omit it for ordinary differential painting.
 Return :RESIZED for stale dimensions."
   (declare (type terminal terminal)
            (type (integer 0 *) cols rows)
@@ -563,14 +1082,20 @@ Return :RESIZED for stale dimensions."
         ;; Redraw even if the terminal returns to its last acknowledged size.
         (setf (terminal-cols terminal) nil)
         (return-from present :resized))
-      (let* ((screen (or previous
+      (let* ((capabilities (terminal-capabilities terminal))
+             (previous (and previous
+                            (eq (screen-capabilities previous) capabilities)
+                            previous))
+             (screen (or previous
                          (make-screen cols
                                       (make-array rows :initial-element ())
                                       (if cursor (first  cursor) 0)
                                       (if cursor (second cursor) 0)
-                                      (not (null cursor)))))
+                                      (not (null cursor))
+                                      capabilities)))
              (output (with-output-to-string (stream)
-                       (draw-screen stream screen spans cursor (null previous)))))
+                       (draw-screen stream screen spans cursor (null previous)
+                                    capabilities body-height))))
         (unless (zerop (length output)) (funcall (terminal-writer terminal) output))
         (setf (terminal-screen terminal) screen)
         :ok))))

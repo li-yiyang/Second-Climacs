@@ -8,4 +8,6 @@
   (:export #:climacs
            #:frame #:current-window #:window #:attach-view #:detach-view
            #:logical-line #:physical-line #:project-line #:hit-test
+           #:terminal-view #:view-decorations #:decoration #:make-decoration
+           #:define-face #:compose-row #:scroll-by-columns
            #:bind-key #:dispatch-event #:redisplay))

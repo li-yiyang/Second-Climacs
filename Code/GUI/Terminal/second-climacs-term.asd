@@ -19,6 +19,7 @@
     ((:file "packages")
      (:file "view")
      (:file "line")
+     (:file "decorations")
      (:file "redisplay")
      (:file "commands")))
    (:file "gui")))
