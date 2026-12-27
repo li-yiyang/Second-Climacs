@@ -9,6 +9,8 @@
 
   (:export
    #:buffer
+   #:buffer-filepath
+   #:buffer-file-pathname
    #:standard-buffer
    #:buffer-analyzer
    #:make-empty-standard-buffer

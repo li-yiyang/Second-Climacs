@@ -29,6 +29,10 @@
   (case mode
     (:fundamental "Fundamental")
     (:common-lisp "Common Lisp")
+    (:paredit "Paredit")
+    (:overwrite "Overwrite")
+    (:auto-fill "Auto Fill")
+    (:return-indents "Return Indents")
     (t (string-capitalize (substitute #\Space #\-
                                       (string-downcase (symbol-name mode)))))))
 
@@ -283,6 +287,73 @@ When VIEW is supplied, annotate each minor mode with its state in VIEW."
                           (princ-to-string condition))))
            :redraw))))))
 
+(defun apply-minor-mode-argument (frame name argument)
+  "Set minor mode NAME in FRAME from ARGUMENT, reporting the outcome.
+NIL toggles; positive integer enables; zero disables."
+  (let* ((view (current-view frame))
+         (reason (minor-mode-unavailable-reason view name)))
+    (cond
+      (reason
+       (setf (frame-message frame) reason)
+       :redraw)
+      (t
+       (let* ((enable-p (minor-mode-target-enabled-p view name argument))
+              (active-p (minor-mode-active-p view name))
+              (display (minor-mode-display-name name)))
+         (cond
+           ((and enable-p active-p)
+            (setf (frame-message frame)
+                  (format nil "~A mode is already enabled" display))
+            :redraw)
+           ((and (not enable-p) (not active-p))
+            (setf (frame-message frame)
+                  (format nil "~A mode is not enabled" display))
+            :redraw)
+           (t
+            (handler-case
+                (progn
+                  (set-minor-mode view name enable-p)
+                  (setf (frame-message frame)
+                        (format nil "~A mode ~A" display
+                                (if enable-p "enabled" "disabled")))
+                  :redraw)
+              (error (condition)
+                (setf (frame-message frame)
+                      (format nil "Cannot ~A ~A mode: ~A"
+                              (if enable-p "enable" "disable")
+                              display
+                              (command-message-text
+                               (princ-to-string condition))))
+                :redraw)))))))))
+
+(defun toggle-minor-mode-command (frame mode-input &optional argument)
+  "Toggle or set the minor mode named MODE-INPUT according to ARGUMENT."
+  (let ((name (parse-minor-mode-name mode-input)))
+    (if (null name)
+        (progn
+          (setf (frame-message frame) "No minor mode given")
+          :redraw)
+        (apply-minor-mode-argument frame name argument))))
+
+(defun register-minor-mode-toggle (command-name mode-name &key summary documentation)
+  "Register COMMAND-NAME to toggle minor mode MODE-NAME in the current view.
+The command accepts an optional prefix argument: NIL toggles, a positive
+integer enables and zero disables.  Return COMMAND-NAME."
+  (register-command command-name
+                    (lambda (frame &optional argument)
+                      (apply-minor-mode-argument frame mode-name argument))
+                    nil
+                    :category :mode
+                    :mutation-policy :configuration
+                    :summary (or summary
+                                 (format nil "Toggle ~A mode"
+                                         (minor-mode-display-name mode-name)))
+                    :documentation
+                    (or documentation
+                        (format nil "Toggle minor mode ~A in the current view; an optional prefix argument enables when positive and disables when zero."
+                                (minor-mode-display-name mode-name))))
+  command-name)
+
 (defun paredit-mode-command (frame)
   "Toggle Paredit in FRAME's current view, explaining unsupported modes."
   (let* ((view (current-view frame))
@@ -349,6 +420,14 @@ When VIEW is supplied, annotate each minor mode with its state in VIEW."
                   :mutation-policy :configuration
                   :summary "Disable a minor mode in the current view"
                   :documentation "Read a minor mode name, then disable it in the current view.")
+
+(register-command "toggle-minor-mode" #'toggle-minor-mode-command
+                  :prompts '((:label "Toggle minor mode: "
+                              :completion minor-mode-completions))
+                  :category :mode
+                  :mutation-policy :configuration
+                  :summary "Toggle a minor mode in the current view"
+                  :documentation "Read a minor mode name and toggle it in the current view; an optional prefix argument enables when positive and disables when zero.")
 
 (register-command "paredit-mode" #'paredit-mode-command nil
                   :category :mode

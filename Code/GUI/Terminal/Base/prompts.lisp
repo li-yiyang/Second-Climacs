@@ -15,6 +15,8 @@ Slot Values:
 + LEFT: cached display column scrolled off the left edge to keep the cursor visible;
 + COMPLETION: completion provider designator (:COMMAND, :PATH, function or
   symbol) or NIL;
++ BASE-DIRECTORY: directory captured when the prompt starts, used to resolve
+  relative path input and completion even after the initial text is erased;
 + EDITOR: private Fundamental editing frame, never attached to the source."
   (kind :string :type (member :string :choice))
   (label "" :type string)
@@ -24,16 +26,19 @@ Slot Values:
   (continuation nil :type (or null function))
   (left 0 :type (integer 0 *))
   (completion nil :type (or null keyword symbol function))
+  (base-directory nil)
   editor history-key (history-index -1) draft)
 
 (defstruct candidate text label annotation id (start 0) end)
-(defstruct completion-menu candidates (index 0) selected viewport)
+(defstruct completion-menu candidates (index 0) selected (offset 0) viewport)
 
 (defun dismiss-completions (frame)
   (let ((menu (frame-completion-menu frame)))
-    (when (and menu (completion-menu-viewport menu))
-      (setf (window-pending-viewport (current-window frame)) (completion-menu-viewport menu)))
-    (setf (frame-completion-menu frame) nil)))
+    (when menu
+      (when (completion-menu-viewport menu)
+        (setf (window-pending-viewport (current-window frame))
+              (completion-menu-viewport menu)))
+      (setf (frame-completion-menu frame) nil))))
 
 (defun make-prompt-editor (frame input cursor)
   (let* ((editor (make-frame (frame-terminal frame)))
@@ -136,10 +141,15 @@ either edge are replaced by spaces so no incomplete glyph is displayed."
   "Re-render FRAME's active prompt using the terminal's current width."
   (let ((state (frame-prompt-state frame)))
     (when state
-      (multiple-value-bind (cols rows)
-          (term:terminal-size (frame-terminal frame))
-        (declare (ignore rows))
-        (refresh-prompt frame (max 1 cols))))
+      (if (null (frame-terminal frame))
+          ;; Headless frames have no display to clip against; retain full text.
+          (set-rendered-prompt frame
+                               (prompt-full-text state)
+                               (prompt-full-cursor state))
+          (multiple-value-bind (cols rows)
+              (term:terminal-size (frame-terminal frame))
+            (declare (ignore rows))
+            (refresh-prompt frame (max 1 cols)))))
     state))
 
 (defun string-prefix-p (prefix string &key (test #'char=))
@@ -147,22 +157,30 @@ either edge are replaced by spaces so no incomplete glyph is displayed."
        (loop :for index :below (length prefix)
              :always (funcall test (char prefix index) (char string index)))))
 
-(defgeneric prompt-completions (kind input cursor)
+(defgeneric prompt-completions (kind input cursor &optional base-directory)
   (:documentation
    "Return replacement candidates for prompt INPUT before CURSOR.
-KIND is :COMMAND or :PATH.  Each candidate replaces INPUT[0:CURSOR]."))
+KIND is :COMMAND or :PATH.  BASE-DIRECTORY is the prompt's captured
+initiating directory for relative path completion.  Each candidate replaces
+INPUT[0:CURSOR]."))
 
-(defun prompt-string (frame label continuation &optional initial &key completion)
+(defun prompt-string (frame label continuation &optional initial &key completion base-directory)
   "Prompt for an editable UTF-8 string.
 
 LABEL prefixes the prompt and INITIAL optionally pre-fills the input with
 the cursor at its end.  CONTINUATION is called with the accepted string and
 must return :REDRAW or :EXIT.  COMPLETION selects TAB completion and is
-:COMMAND or :PATH.  Return :REDRAW while input is pending."
+:COMMAND or :PATH.  BASE-DIRECTORY is captured with the prompt state so path
+resolution and completion keep the initiating file's directory after erasing
+INITIAL.  Return :REDRAW while input is pending."
   (declare (type frame frame)
            (type string label))
   (check-type initial (or null string))
-  (let ((input (or initial "")))
+  (remove-overlay frame)
+  (let* ((input (or initial ""))
+         (base-directory (or base-directory
+                             (and (eq completion :path)
+                                  (view-file-directory (current-view frame))))))
     (setf (frame-prompt-state frame)
           (make-prompt-state :kind :string
                              :label label
@@ -172,7 +190,8 @@ must return :REDRAW or :EXIT.  COMPLETION selects TAB completion and is
                              :cursor (length input)
                              :continuation (validate-continuation continuation)
                              :left 0
-                             :completion completion))
+                             :completion completion
+                             :base-directory base-directory))
     (render-prompt frame)
     :redraw))
 
@@ -187,6 +206,7 @@ CONTINUATION is called with the accepted character downcased and must return
   (unless (and (listp choices) choices (every #'characterp choices))
     (error "Prompt choices must be a non-empty list of characters, got ~S."
            choices))
+  (remove-overlay frame)
   (setf (frame-prompt-state frame)
         (make-prompt-state :kind :choice
                            :label label

@@ -22,8 +22,45 @@
                                       (user-homedir-pathname))))
         (t namestring)))
 
-(defun resolve-file-pathname (input)
-  "Resolve prompted path INPUT against the default directory, or NIL if blank."
+(defun normalize-resolved-pathname (pathname)
+  "Collapse lexical . and .. components in an absolute PATHNAME."
+  (let ((directory (pathname-directory pathname)))
+    (if (not (and (consp directory) (eq (first directory) :absolute)))
+        pathname
+        (let ((stack nil))
+          (dolist (component (rest directory))
+            (cond ((member component '("." :current) :test #'equal))
+                  ((member component '(".." :up) :test #'equal)
+                   (when stack (pop stack)))
+                  (t (push component stack))))
+          (make-pathname :directory (cons :absolute (nreverse stack))
+                         :defaults pathname)))))
+
+(defun resolve-base-directory (base-directory)
+  "Return BASE-DIRECTORY as a directory pathname, falling back to the default.
+A file pathname is accepted and reduced to its containing directory."
+  (let* ((base (or base-directory (default-file-directory)))
+         (pathname (etypecase base
+                     (pathname base)
+                     (string (pathname (expand-home-prefix base)))))
+         (pathname (if (uiop:absolute-pathname-p pathname)
+                       pathname
+                       (merge-pathnames pathname (default-file-directory)))))
+    (if (or (pathname-name pathname) (pathname-type pathname))
+        (uiop:ensure-directory-pathname
+         (uiop:pathname-directory-pathname pathname))
+        (uiop:ensure-directory-pathname pathname))))
+
+(defun directory-prompt-initial (directory)
+  "Return DIRECTORY's namestring with a trailing separator for path prompts."
+  (namestring (uiop:ensure-directory-pathname directory)))
+
+(defun resolve-file-pathname (input &optional base-directory)
+  "Resolve prompted path INPUT against BASE-DIRECTORY, or NIL if blank.
+Relative paths, including ../ forms, merge against BASE-DIRECTORY when it is
+supplied; otherwise they merge against the initiating view's file directory
+captured by the caller, or the default directory when there is no file.
+Absolute and ~/ paths ignore BASE-DIRECTORY."
   (let* ((text (etypecase input
                  (pathname (namestring input))
                  (string input)))
@@ -32,10 +69,13 @@
       (return-from resolve-file-pathname nil))
     (when (position (code-char 0) text)
       (error "Invalid path: NUL character"))
-    (merge-pathnames (pathname text) *default-pathname-defaults*)))
+    (normalize-resolved-pathname
+     (merge-pathnames (pathname text)
+                      (resolve-base-directory base-directory)))))
 
 (defun normalize-target-pathname (pathname)
-  (merge-pathnames (pathname pathname) *default-pathname-defaults*))
+  (normalize-resolved-pathname
+   (merge-pathnames (pathname pathname) (default-file-directory))))
 
 (defun directory-pathname-p (pathname)
   (and (null (pathname-name pathname))
@@ -251,9 +291,11 @@ time so every line is reported in order without per-line line-number lookups."
     result))
 
 (defun make-buffer-from-file (pathname)
-  "Return a new buffer and the text originally read from PATHNAME."
+  "Return a new buffer and the text originally read from PATHNAME.
+The buffer retains PATHNAME as its file identity."
   (let ((content (read-file-string pathname))
         (buffer (core:make-empty-standard-buffer)))
+    (setf (core:buffer-filepath buffer) (normalize-target-pathname pathname))
     (when (plusp (length content))
       (edit:insert-items (edit:point buffer) content)
       (c:beginning-of-buffer (edit:point buffer)))
@@ -278,6 +320,7 @@ time so every line is reported in order without per-line line-number lookups."
   (let* ((window (current-window frame))
          (old (core:view window)))
     (unless (eq old view)
+      (dismiss-completion-at-point frame)
       (when old
         (setf (view-saved-viewport old) (saved-viewport-request window))
         (detach-view window))
@@ -348,28 +391,34 @@ time so every line is reported in order without per-line line-number lookups."
 ;;; Opening, inserting and saving files
 
 (defun open-file-view (frame pathname)
-  (when (directory-target-p pathname)
-    (error "Path is a directory: ~A" pathname))
-  (let ((view (or (find-view-by-file frame pathname)
-                  (multiple-value-bind (buffer original)
-                      (if (safe-probe-file pathname)
-                          (make-buffer-from-file pathname)
-                          (core:make-empty-standard-buffer))
-                    (let ((new (make-view-for-path buffer pathname)))
-                      (setf (view-filepath new) pathname
-                            ;; NIL means absent; an existing empty file has a
-                            ;; non-NIL content fingerprint.
-                            (view-disk-version new)
-                            (and original (content-fingerprint original)))
-                      new)))))
-    (switch-to-view frame view)
-    (setf (frame-message frame) "")
-    :redraw))
+  (let ((pathname (normalize-target-pathname pathname)))
+    (when (directory-target-p pathname)
+      (error "Path is a directory: ~A" pathname))
+    (let ((view (or (find-view-by-file frame pathname)
+                    (multiple-value-bind (buffer original)
+                        (if (safe-probe-file pathname)
+                            (make-buffer-from-file pathname)
+                            (core:make-empty-standard-buffer))
+                      (setf (core:buffer-filepath buffer) pathname)
+                      (let ((new (make-view-for-path buffer pathname)))
+                        ;; NIL means absent; an existing empty file has a
+                        ;; non-NIL content fingerprint.
+                        (setf (view-disk-version new)
+                              (and original (content-fingerprint original)))
+                        new)))))
+      (switch-to-view frame view)
+      (setf (frame-message frame) "")
+      :redraw)))
 
-(defun find-file (frame path-input)
-  "Open PATH-INPUT or switch to its existing view."
+(defun find-file (frame path-input &optional base-directory)
+  "Open PATH-INPUT or switch to its existing view.
+Relative paths resolve against BASE-DIRECTORY, by default the current
+view's file directory or the default directory when it has no file."
   (handler-case
-      (let ((pathname (resolve-file-pathname path-input)))
+      (let ((pathname (resolve-file-pathname
+                       path-input
+                       (or base-directory
+                           (view-file-directory (current-view frame))))))
         (if (null pathname)
             (progn
               (setf (frame-message frame) "Quit")
@@ -386,12 +435,13 @@ time so every line is reported in order without per-line line-number lookups."
              (concatenate 'string component "/")))
       (file-namestring pathname)))
 
-(defmethod prompt-completions ((kind (eql :path)) input cursor)
-  (let* ((prefix (subseq (string input) 0 cursor)))
+(defmethod prompt-completions ((kind (eql :path)) input cursor &optional base-directory)
+  (let* ((prefix (subseq (string input) 0 cursor))
+         (base (resolve-base-directory base-directory)))
     (handler-case
         (cond
           ((zerop (length prefix))
-           (let* ((directory (uiop:getcwd))
+           (let* ((directory base)
                   (names (append (mapcar #'file-namestring
                                          (uiop:directory-files directory))
                                  (mapcar (lambda (path)
@@ -408,12 +458,14 @@ time so every line is reported in order without per-line line-number lookups."
                   (name-prefix (if slash
                                    (subseq prefix (1+ slash))
                                    prefix))
-                  (directory (if (zerop (length display-dir))
-                                 (uiop:getcwd)
-                                 (merge-pathnames
-                                  (uiop:ensure-directory-pathname
-                                   (expand-home-prefix display-dir))
-                                  (uiop:getcwd))))
+                  (directory
+                    (if (zerop (length display-dir))
+                        base
+                        (normalize-resolved-pathname
+                         (merge-pathnames
+                          (uiop:ensure-directory-pathname
+                           (expand-home-prefix display-dir))
+                          base))))
                   (entries
                     (append
                      (mapcar (lambda (path)
@@ -432,15 +484,22 @@ time so every line is reported in order without per-line line-number lookups."
       (error () nil))))
 
 (defun prompt-find-file (frame)
-  (prompt-string frame "Find file: "
-                 (lambda (input) (find-file frame input))
-                 nil
-                 :completion :path))
+  (let* ((base (view-file-directory (current-view frame)))
+         (initial (directory-prompt-initial base)))
+    (prompt-string frame "Find file: "
+                   (lambda (input) (find-file frame input base))
+                   initial
+                   :completion :path
+                   :base-directory base)))
 
-(defun insert-file (frame path-input)
-  "Insert PATH-INPUT's contents at point and mark the current buffer modified."
+(defun insert-file (frame path-input &optional base-directory)
+  "Insert PATH-INPUT's contents at point and mark the current buffer modified.
+Relative paths resolve like FIND-FILE against the current file directory."
   (handler-case
-      (let ((pathname (resolve-file-pathname path-input)))
+      (let ((pathname (resolve-file-pathname
+                       path-input
+                       (or base-directory
+                           (view-file-directory (current-view frame))))))
         (if (null pathname)
             (progn
               (setf (frame-message frame) "Quit")
@@ -456,10 +515,13 @@ time so every line is reported in order without per-line line-number lookups."
       :redraw)))
 
 (defun prompt-insert-file (frame)
-  (prompt-string frame "Insert file: "
-                 (lambda (input) (insert-file frame input))
-                 nil
-                 :completion :path))
+  (let* ((base (view-file-directory (current-view frame)))
+         (initial (directory-prompt-initial base)))
+    (prompt-string frame "Insert file: "
+                   (lambda (input) (insert-file frame input base))
+                   initial
+                   :completion :path
+                   :base-directory base)))
 
 (defun directory-target-p (pathname)
   (or (directory-pathname-p pathname)
@@ -537,14 +599,19 @@ time so every line is reported in order without per-line line-number lookups."
           (path (save-view-checked frame view path))
           (t (prompt-save-buffer-as frame)))))
 
-(defun save-buffer-as (frame path-input)
-  "Save the current buffer to PATH-INPUT, confirming an existing target."
+(defun save-buffer-as (frame path-input &optional base-directory)
+  "Save the current buffer to PATH-INPUT, confirming an existing target.
+Relative paths resolve against BASE-DIRECTORY, by default the current
+view's file directory or the default directory when it has no file."
   (when (typep (current-view frame) 'result-view)
     (setf (frame-message frame) "Results are read-only")
     (return-from save-buffer-as :redraw))
   (handler-case
-      (let ((view (current-view frame))
-            (pathname (resolve-file-pathname path-input)))
+      (let* ((view (current-view frame))
+             (pathname (resolve-file-pathname
+                        path-input
+                        (or base-directory
+                            (view-file-directory view)))))
         (if (null pathname)
             (progn
               (setf (frame-message frame) "Write cancelled")
@@ -555,10 +622,14 @@ time so every line is reported in order without per-line line-number lookups."
       :redraw)))
 
 (defun prompt-save-buffer-as (frame)
-  (prompt-string frame "Write file: "
-                 (lambda (input) (save-buffer-as frame input))
-                 nil
-                 :completion :path))
+  (let* ((view (current-view frame))
+         (base (view-file-directory view))
+         (initial (directory-prompt-initial base)))
+    (prompt-string frame "Write file: "
+                   (lambda (input) (save-buffer-as frame input base))
+                   initial
+                   :completion :path
+                   :base-directory base)))
 
 ;;; New, switch and kill buffer
 
@@ -655,18 +726,23 @@ time so every line is reported in order without per-line line-number lookups."
         (save-view-checked frame view pathname
                            :confirm-overwrite nil
                            :on-success continue)
-        (prompt-string
-         frame "Write file: "
-         (lambda (input)
-           (handler-case
-               (let ((resolved (resolve-file-pathname input)))
-                 (if resolved
-                     (save-view-checked frame view resolved
-                                        :confirm-overwrite t :on-success continue)
-                     (progn (setf (frame-message frame) "Exit cancelled") :redraw)))
-             (error (condition)
-               (setf (frame-message frame) (format nil "Write file: ~A" condition))
-               :redraw)))))))
+        (let* ((base (view-file-directory view))
+               (initial (directory-prompt-initial base)))
+          (prompt-string
+           frame "Write file: "
+           (lambda (input)
+             (handler-case
+                 (let ((resolved (resolve-file-pathname input base)))
+                   (if resolved
+                       (save-view-checked frame view resolved
+                                          :confirm-overwrite t :on-success continue)
+                       (progn (setf (frame-message frame) "Exit cancelled") :redraw)))
+               (error (condition)
+                 (setf (frame-message frame) (format nil "Write file: ~A" condition))
+                 :redraw)))
+           initial
+           :completion :path
+           :base-directory base)))))
 
 (defun prompt-exit-dirty (frame views)
   (let* ((view (first views))

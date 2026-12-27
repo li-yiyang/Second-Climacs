@@ -132,16 +132,21 @@ No Lisp reader or evaluator runs on user input."
       (error "No arglist available for ~S" symbol))
     lambda-list))
 
-(defun lisp-symbol-documentation (symbol)
+(defun lisp-symbol-documentation-for-kinds (symbol kinds)
+  "Return (KIND DOCUMENTATION) entries for SYMBOL in KINDS."
   (let ((entries nil))
-    (dolist (kind '(function variable type structure compiler-macro
-                    method-combination))
+    (dolist (kind kinds)
       (let ((documentation
               (handler-case (documentation symbol kind)
                 (error () nil))))
         (when (and (stringp documentation) (plusp (length documentation)))
           (push (list kind documentation) entries))))
     (nreverse entries)))
+
+(defun lisp-symbol-documentation (symbol)
+  (lisp-symbol-documentation-for-kinds
+   symbol
+   '(function variable type structure compiler-macro method-combination)))
 
 ;;; Evaluation, expansion and introspection
 
@@ -190,6 +195,44 @@ No Lisp reader or evaluator runs on user input."
                          :prefix "Documentation:"))))
     (error (condition)
       (report-evaluation-error frame "Documentation" condition))))
+
+(defun com-describe-variable (frame &optional designator)
+  "Show Lisp variable documentation for DESIGNATOR or the symbol at point."
+  (handler-case
+      (lisp-call-in-view-package
+       frame
+       (lambda ()
+         (let* ((symbol (lisp-resolve-symbol frame designator))
+                (entries (lisp-symbol-documentation-for-kinds
+                          symbol '(variable))))
+           (execute-lisp frame "Describe variable"
+                         (lambda ()
+                           (if entries
+                               (values (list* symbol entries))
+                               (error "~S is not documented as a variable"
+                                      symbol)))
+                         :prefix "Documentation:"))))
+    (error (condition)
+      (report-evaluation-error frame "Describe variable" condition))))
+
+(defun com-describe-function (frame &optional designator)
+  "Show Lisp function documentation for DESIGNATOR or the symbol at point."
+  (handler-case
+      (lisp-call-in-view-package
+       frame
+       (lambda ()
+         (let* ((symbol (lisp-resolve-symbol frame designator))
+                (entries (lisp-symbol-documentation-for-kinds
+                          symbol '(function))))
+           (execute-lisp frame "Describe function"
+                         (lambda ()
+                           (if entries
+                               (values (list* symbol entries))
+                               (error "~S is not documented as a function"
+                                      symbol)))
+                         :prefix "Documentation:"))))
+    (error (condition)
+      (report-evaluation-error frame "Describe function" condition))))
 
 (defun com-macroexpand-1 (frame)
   "Show one macroexpansion step for the expression at point."
@@ -287,6 +330,20 @@ No Lisp reader or evaluator runs on user input."
                   :summary "Show documentation for the symbol at point"
                   :documentation "Resolve the symbol at point with FIND-SYMBOL and show its function, variable, type or other documentation without evaluating source text. Example: place point on a documented symbol and run M-x documentation")
 
+(register-command "describe-variable" #'com-describe-variable nil
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Show Lisp documentation for a variable"
+                  :documentation "Resolve the symbol at point with FIND-SYMBOL and show its Common Lisp variable documentation without evaluating source text. Example: place point on *STANDARD-OUTPUT* and press C-h v")
+
+(register-command "describe-function" #'com-describe-function nil
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Show Lisp documentation for a function"
+                  :documentation "Resolve the symbol at point with FIND-SYMBOL and show its Common Lisp function documentation without evaluating source text. Example: place point on CAR and press C-h f")
+
 (register-command "macroexpand-1" #'com-macroexpand-1 nil
                   :category :evaluation
                   :modes '(:common-lisp)
@@ -349,3 +406,11 @@ No Lisp reader or evaluator runs on user input."
                   :mutation-policy :none
                   :summary "Visit the previous retained source diagnostic"
                   :documentation "Move backward through retained compiler warnings and errors and visit their recorded source range, refusing stale locations after edits. Example: run M-x compile-buffer then M-x previous-diagnostic")
+
+
+;;; Lisp mode key bindings for documentation lookup
+
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\v) "describe-variable")
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\f) "describe-function")

@@ -22,8 +22,11 @@
      (:file "line")
      (:file "decorations")
      (:file "prompts")
+     (:file "widgets")
      (:file "redisplay")
+     (:file "undo")
      (:file "commands")
+     (:file "completion")
      (:file "modes")
      (:file "interaction")
      (:file "editing")
@@ -33,6 +36,7 @@
      (:file "results")
      (:file "result-commands")
      (:file "mode-commands")
+     (:file "minor-modes")
      (:file "help-commands")))
    (:file "gui")))
 
@@ -42,6 +46,4 @@
   :serial t
   :components ((:file "Base/syntax")
                (:file "Base/lisp-tools")
-               (:file "Base/lisp-commands")
-               (:file "Base/project")
-               (:file "Base/project-commands")))
+               (:file "Base/lisp-commands")))

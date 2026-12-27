@@ -42,12 +42,49 @@
   (loop for row in inventory when (and (binding-info-active row) (eq command (binding-info-command row)))
         collect (sequence-text (binding-info-keys row))))
 
-(defun prefix-hint (map keys)
+(defun prefix-hint-layer-keys (map)
+  (let ((keys nil) (seen (make-hash-table :test #'equal)))
+    (loop :for layer = map :then (gethash *parent-key* layer)
+          :while layer
+          :do (maphash (lambda (key binding)
+                         (declare (ignore binding))
+                         (unless (or (eq key *parent-key*) (gethash key seen))
+                           (setf (gethash key seen) t)
+                           (push key keys)))
+                       layer))
+    keys))
+
+(defun prefix-map-available-p (map context depth)
+  (and (< depth 8)
+       (some (lambda (key)
+               (multiple-value-bind (binding present)
+                   (effective-key-entry map key)
+                 (and present
+                      (if (hash-table-p binding)
+                          (prefix-map-available-p binding context (1+ depth))
+                          (and (consp binding)
+                               (let ((command
+                                       (resolve-binding-command (car binding))))
+                                 (or (null context)
+                                     (and command
+                                          (command-available-p command context)))))))))
+             (prefix-hint-layer-keys map))))
+
+(defun prefix-hint (map keys &optional context)
   (let ((options nil))
-    (loop for layer = map then (gethash *parent-key* layer) while layer do
-      (maphash (lambda (key binding)
-                 (when (and binding (not (eq key *parent-key*)))
-                   (pushnew (gesture-text key) options :test #'equal))) layer))
+    (dolist (key (prefix-hint-layer-keys map))
+      (multiple-value-bind (binding present) (effective-key-entry map key)
+        (when (and present
+                   (if (hash-table-p binding)
+                       (or (null context)
+                           (prefix-map-available-p binding context 0))
+                       (and (consp binding)
+                            (let ((command
+                                    (resolve-binding-command (car binding))))
+                              (or (null context)
+                                  (and command
+                                       (command-available-p command context)))))))
+          (pushnew (gesture-text key) options :test #'equal))))
     (format nil "~A-  ~{~A~^  ~}" (sequence-text keys) (sort options #'string<))))
 
 (defun component-match-p (pattern name)
@@ -56,17 +93,33 @@
         unless hit return nil do (setf start (+ hit (length part))) finally (return t)))
 
 (defun command-candidates (frame input cursor &optional include-unavailable)
-  (let* ((prefix (subseq input 0 cursor)) (inventory (binding-inventory (current-view frame)))
-         (names (interactive-command-name-candidates))
-         (matches (remove-if-not (lambda (name) (string-prefix-p prefix name :test #'char-equal)) names)))
-    (loop for name in (or matches (remove-if-not (lambda (name) (component-match-p prefix name)) names))
-          for command = (find-command name) for reason = (command-availability-reason command frame)
-          when (or include-unavailable (null reason))
-            collect (make-candidate :text name :id command :end cursor
-                      :annotation (format nil "~{~A ~}~A~@[ [~A]~]~@[ — ~A~]"
-                                    (command-key-labels command inventory)
-                                    (second-climacs-command:command-summary command)
-                                    (first (second-climacs-command:command-modes command)) reason)))))
+  (let* ((prefix (subseq input 0 cursor))
+         (inventory (binding-inventory (current-view frame)))
+         (entries
+           (loop :for name :in (interactive-command-name-candidates)
+                 :for command = (find-command name)
+                 :for reason = (and command
+                                    (command-availability-reason command frame))
+                 :when (and command (or include-unavailable (null reason)))
+                   :collect (list name command reason)))
+         (prefix-matches
+           (remove-if-not (lambda (entry)
+                            (string-prefix-p prefix (first entry)
+                                             :test #'char-equal))
+                          entries))
+         (chosen (or prefix-matches
+                     (remove-if-not (lambda (entry)
+                                      (component-match-p prefix (first entry)))
+                                    entries))))
+    (loop :for (name command reason) :in chosen
+          :collect (make-candidate
+                    :text name :id command :end cursor
+                    :annotation
+                    (format nil "~{~A ~}~A~@[ [~A]~]~@[ — ~A~]"
+                            (command-key-labels command inventory)
+                            (second-climacs-command:command-summary command)
+                            (first (second-climacs-command:command-modes command))
+                            reason)))))
 
 (defun completion-help (frame state)
   "Suspend the minibuffer without submitting or recording its draft."
@@ -78,10 +131,11 @@
         (dismiss-completions frame)
         (clear-prompt frame)
         (invoke-registered-command frame "describe-command" (list (second-climacs-command:command-name command)))
-        (if (and (typep (current-view frame) 'result-view) (not (eq source (current-view frame))))
-            (setf (result-resume (current-view frame))
-                  (lambda () (setf (frame-prompt-state frame) state (frame-completion-menu frame) menu)
-                             (render-prompt frame)))
-            (progn (setf (frame-prompt-state frame) state (frame-completion-menu frame) menu)
-                   (render-prompt frame))))))
+        (flet ((restore ()
+                 (setf (frame-prompt-state frame) state
+                       (frame-completion-menu frame) menu)
+                 (render-prompt frame)))
+          (if (and (typep (current-view frame) 'result-view) (not (eq source (current-view frame))))
+              (setf (result-resume (current-view frame)) #'restore)
+              (restore))))))
   :redraw)

@@ -30,6 +30,10 @@
 
 (defparameter *global-table* (make-command-table))
 
+(defun make-major-mode-command-table ()
+  "Create an empty major-mode table inheriting global bindings."
+  (make-command-table *global-table*))
+
 (defgeneric view-command-table (view)
   (:documentation
    "Return the command table consulted for keys in VIEW.  The default is
@@ -186,19 +190,35 @@ table.  Return COMMAND as supplied."
               :do (edit:move-cursor-to-line (edit:point site) line index)
                   (setf (edit:preferred-column site) preferred))))))
 
+(defun undo-recording-operation-p (operation)
+  (not (member operation
+               '(edit:move edit:mark-object edit:set-mark-or-toggle-active
+                 edit:activate-mark edit:deactivate-mark edit:pop-mark
+                 edit:exchange-point-and-mark edit:copy edit:back-to-indentation)
+               :test #'eq)))
+
 (defun perform-edit (frame operation &rest arguments)
-  (let* ((buffer (c:buffer (current-cursor frame)))
-         (before (c:current-time buffer)))
-    (if (and (eq operation 'edit:move) (edit:other-sites buffer))
-        (move-sites buffer arguments)
-        (apply #'edit:perform buffer operation arguments))
-    (unless (eql before (c:current-time buffer))
-      (deactivate-regions frame)))
+  (flet ((run ()
+           (let* ((buffer (c:buffer (current-cursor frame)))
+                  (before (c:current-time buffer)))
+             (if (and (eq operation 'edit:move) (edit:other-sites buffer))
+                 (move-sites buffer arguments)
+                 (apply #'edit:perform buffer operation arguments))
+             (unless (eql before (c:current-time buffer))
+               (deactivate-regions frame)))))
+    (if (and (undo-recording-operation-p operation)
+             (not *undo-transaction-active*)
+             (not *undo-command-active*))
+        (call-with-undo-transaction (c:buffer (current-cursor frame)) #'run)
+        (run)))
   (setf (window-follow-p (current-window frame)) t)
   :redraw)
 
 (defun request-exit (frame)
-  (request-file-exit frame))
+  "Quit the frontend UI without closing buffers or files.
+The next terminal session resumes the same editing state."
+  (declare (ignore frame))
+  :exit)
 
 ;;; Command availability
 
@@ -208,12 +228,29 @@ table.  Return COMMAND as supplied."
 (defmethod second-climacs-command:command-context-modes ((view terminal-view))
   (view-modes view))
 
+(defun command-context-view (context)
+  (cond ((typep context 'frame) (current-view context))
+        ((typep context 'terminal-view) context)
+        (t nil)))
+
+(defun result-view-read-only-command-p (command context)
+  (let ((view (command-context-view context)))
+    (and view
+         (typep view 'result-view)
+         (not (member (second-climacs-command:command-mutation-policy command)
+                      '(:none :workspace :clipboard)))
+         (not (equal (second-climacs-command:command-name command)
+                     "request-exit")))))
+
 (defmethod second-climacs-command:command-availability-status :around
     (command (context frame))
-  (if (and (typep (current-view context) 'result-view)
-           (not (member (second-climacs-command:command-mutation-policy command)
-                        '(:none :workspace :clipboard)))
-           (not (equal (second-climacs-command:command-name command) "request-exit")))
+  (if (result-view-read-only-command-p command context)
+      (values nil "Results are read-only")
+      (call-next-method)))
+
+(defmethod second-climacs-command:command-availability-status :around
+    (command (context terminal-view))
+  (if (result-view-read-only-command-p command context)
       (values nil "Results are read-only")
       (call-next-method)))
 
@@ -265,6 +302,11 @@ table.  Return COMMAND as supplied."
 
 (defun handle-paste (frame text)
   (let ((normalized (normalize-paste-text text)))
+    ;; A paste is editor input, not a popup selection. Fall through to the
+    ;; usual prompt, read-only and buffer handling for the same event.
+    (when (and (plusp (length normalized)) (frame-overlay frame)
+               (overlay-capture-input-p (frame-overlay frame) frame))
+      (remove-overlay frame))
     (cond
       ((frame-key-handler frame)
        (setf (frame-message frame) "Paste unavailable in current mode")
@@ -282,7 +324,11 @@ table.  Return COMMAND as supplied."
 
 (defun mouse-source-position (frame x y)
   "Return (VALUES WINDOW LINE INDEX) for body cell X,Y, or NIL.
-Clicking past the visible end of a row targets the source line end."
+Clicking past the visible end of a row targets the source line end. An
+occluding overlay blocks cells until it is dismissed."
+  (let ((overlay-layout (frame-overlay-layout frame)))
+    (when (and overlay-layout (overlay-layout-covers-p overlay-layout x y))
+      (return-from mouse-source-position nil)))
   (multiple-value-bind (window line index) (hit-test frame x y)
     (if window
         (values window line index)
@@ -327,9 +373,29 @@ Clicking past the visible end of a row targets the source line end."
 
 (defun handle-mouse (frame button action x y modifiers)
   (cond
+    ((and (frame-overlay frame)
+          (overlay-capture-input-p (frame-overlay frame) frame)
+          (frame-overlay-layout frame)
+          (overlay-layout-covers-p (frame-overlay-layout frame) x y))
+     (let ((overlay (frame-overlay frame)))
+       (cond
+         ((member button '(:wheel-up :wheel-down))
+          (if (typeout-window-p overlay)
+              (if (typeout-candidates overlay)
+                  (typeout-move-selection
+                   overlay (if (eq button :wheel-down) 1 -1))
+                  (typeout-scroll
+                   overlay (if (eq button :wheel-down) 3 -3)))
+              (overlay-handle-key overlay frame
+                                  (if (eq button :wheel-down) :down :up)))
+          :redraw)
+         ((and (eq button :left) (eq action :press) (typeout-window-p overlay))
+          (typeout-cancel frame))
+         (t :redraw))))
     ((or (frame-prompt-state frame) (frame-key-handler frame))
      :redraw)
     ((member button '(:wheel-up :wheel-down :wheel-left :wheel-right))
+     (remove-overlay frame)
      (let ((window (current-window frame)))
        (when (and (>= y 0) (nth y (window-lines window)))
          (ecase button
@@ -339,6 +405,7 @@ Clicking past the visible end of a row targets the source line end."
            (:wheel-right (scroll-by-columns window 4)))))
      :redraw)
     ((and (eq button :left) (eq action :press))
+     (remove-overlay frame)
      (multiple-value-bind (window line index)
          (mouse-source-position frame x y)
        (if (null window)
@@ -428,7 +495,19 @@ frame message without unwinding the terminal session."
                                 (append (nreverse collected) leftover))))
                    (handler-case
                        (normalize-command-result
-                        (second-climacs-command:invoke-command command arguments))
+                        (if (and (eq (second-climacs-command:command-mutation-policy
+                                      command)
+                                     :buffer)
+                                 (not (member (second-climacs-command:command-name
+                                               command)
+                                              '("undo" "redo") :test #'string=)))
+                            (call-with-undo-transaction
+                             (view-buffer (current-view frame))
+                             (lambda ()
+                               (second-climacs-command:invoke-command
+                                command arguments)))
+                            (second-climacs-command:invoke-command
+                             command arguments)))
                      (error (condition)
                        (clear-prompt frame)
                        (setf (frame-prefix frame) ()
@@ -517,7 +596,8 @@ leading prompts."
     (sort (remove-duplicates (append canonical aliases) :test #'string=)
           #'string<)))
 
-(defmethod prompt-completions ((kind (eql :command)) input cursor)
+(defmethod prompt-completions ((kind (eql :command)) input cursor &optional base-directory)
+  (declare (ignore base-directory))
   (let* ((prefix (string-trim '(#\Space #\Tab #\Newline #\Return)
                               (subseq (string input) 0 cursor)))
          (names (interactive-command-name-candidates)))
@@ -574,7 +654,13 @@ leading prompts."
   :redraw)
 
 (defun self-insert (frame character)
-  (perform-edit frame 'edit:insert-item character))
+  (let* ((view (current-view frame))
+         (overwrite-p (minor-mode-active-p view :overwrite)))
+    (perform-edit frame 'insert-typed-character character overwrite-p)
+    (when (and (minor-mode-active-p view :auto-fill)
+               (member character '(#\Space #\. #\? #\!)))
+      (perform-edit frame 'auto-fill-line (view-fill-column view)))
+    :redraw))
 
 (defun command-newline (frame)
   (perform-edit frame 'edit:insert-item #\Newline))
@@ -597,7 +683,7 @@ leading prompts."
                            :mutation-policy mutation-policy
                            :numeric-policy :unsupported)))
   (key-command "request-exit" #'request-exit
-               "Exit the editor, handling modified buffers" :file :file)
+               "Quit the frontend UI, keeping buffers for the next session" :file :file)
   (key-command "newline" #'command-newline
                "Insert a newline" :editing :buffer)
   (key-command "insert-tab" #'command-insert-tab
@@ -658,6 +744,11 @@ leading prompts."
   (let ((handler (frame-key-handler frame)))
     (when handler
       (return-from handle-key (funcall handler frame key))))
+  (let ((overlay (frame-overlay frame)))
+    (when (and overlay (overlay-capture-input-p overlay frame))
+      (let ((result (overlay-handle-key overlay frame key)))
+        (unless (eq result :pass)
+          (return-from handle-key result)))))
   (cond ((or (equal key '(:control #\g)) (eq key :escape))
          (invoke-key-command frame "keyboard-quit"))
         ((frame-prompt-state frame)
@@ -674,7 +765,8 @@ leading prompts."
              (cond ((and present (hash-table-p binding))
                     (setf (frame-prefix frame)  binding
                           (frame-prefix-keys frame) (append (and prefix (frame-prefix-keys frame)) (list key))
-                          (frame-message frame) (prefix-hint binding (frame-prefix-keys frame)))
+                          (frame-message frame)
+                          (prefix-hint binding (frame-prefix-keys frame) frame))
                     :redraw)
                    ((and present binding)
                     (dispatch-binding frame binding))
@@ -699,6 +791,7 @@ leading prompts."
     ;; terminal session (and lose unsaved buffers) on a command error.
     (error (condition)
       (clear-prompt frame)
+      (remove-overlay frame)
       (setf (frame-prefix frame)  ()
             (frame-message frame) (princ-to-string condition))
       :redraw)))

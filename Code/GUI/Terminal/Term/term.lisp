@@ -563,7 +563,7 @@ Parameter:
 (defun ascii-key (byte)
   (declare (type (unsigned-byte 8) byte))
   (case byte
-    ((8 127) :backspace)
+    (127     :backspace)
     (9       :tab)
     ((10 13) :return)
     (27      :escape)

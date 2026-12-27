@@ -305,6 +305,25 @@
 (define-editing-command "transpose-lines" command-transpose-lines
   (perform-edit frame 'transpose-neighbors edit:line))
 
+;;; Undo and redo
+
+(register-command "undo" #'com-undo nil
+                  :category :editing
+                  :mutation-policy :buffer
+                  :summary "Undo the last buffer edit"
+                  :documentation "Undo the most recent edit in the current buffer. Edits are recorded per top-level command so a typed character, paste or command is undone in one step.")
+(register-command "redo" #'com-redo nil
+                  :category :editing
+                  :mutation-policy :buffer
+                  :summary "Redo the last undone edit"
+                  :documentation "Redo the most recently undone edit in the current buffer. A new edit clears the redo stack.")
+
+(bind-key *global-table* '((:control #\/)) "undo")
+(bind-key *global-table* '((:control #\_)) "undo")
+(bind-key *global-table* '((:control #\x) #\u) "undo")
+(bind-key *global-table* '((:meta (:control #\/))) "redo")
+(bind-key *global-table* '((:control #\x) #\U) "redo")
+
 ;;; Key bindings
 
 (bind-key *global-table* '((:meta #\f)) "forward-word")

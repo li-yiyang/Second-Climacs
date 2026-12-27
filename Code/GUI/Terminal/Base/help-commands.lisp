@@ -267,6 +267,8 @@
                    (second-climacs-command:command-name command)))
       (add (format nil "Summary: ~A"
                    (second-climacs-command:command-summary command)))
+      (add (format nil "Availability: ~A"
+                   (help-availability-text command view)))
       (if active
           (progn
             (add "Active bindings:")
@@ -322,6 +324,8 @@
                (push (result-row text target) rows))
              (add-detail (command)
                (let ((name (second-climacs-command:command-name command)))
+                 (add (format nil "  Availability: ~A"
+                              (help-availability-text command view)))
                  (dolist (line (help-command-core-lines command))
                    (add (format nil "  ~A" line)))
                  (add (format nil "  Example: ~A"
@@ -394,7 +398,7 @@
                   (let ((entry (lookup-sequence view keys)))
                     (cond
                       ((hash-table-p entry)
-                       (setf (frame-message frame) (prefix-hint entry keys))
+                       (setf (frame-message frame) (prefix-hint entry keys frame))
                        :redraw)
                       ((consp entry)
                        (finish nil))
@@ -423,12 +427,15 @@
               (add "Bindings: active and shadowed entries in precedence order")
               (dolist (binding inventory)
                 (let* ((command (binding-info-command binding))
-                       (name (second-climacs-command:command-name command)))
-                  (add (format nil "~A  ->  ~A  [~A]~:[~;  (shadowed)~]  — ~A"
+                       (name (second-climacs-command:command-name command))
+                       (reason (second-climacs-command:command-availability-reason
+                                command view)))
+                  (add (format nil "~A  ->  ~A  [~A]~:[~;  (shadowed)~]~@[  (unavailable: ~A)~]  — ~A"
                                (sequence-text (binding-info-keys binding))
                                name
                                (help-binding-owner-text (binding-info-mode binding))
                                (not (binding-info-active binding))
+                               reason
                                (second-climacs-command:command-summary command))
                        (and (find-command name) (list :command name))))))
             (add "No bindings found"))))
@@ -455,8 +462,9 @@
                          command view)
           :collect
           (result-row
-           (format nil "~A~@[  ~{~A~^, ~}~]  [~A]  — ~A~@[  (unavailable: ~A)~]"
+           (format nil "~A~@[ (aliases: ~{~A~^, ~})~]~@[  ~{~A~^, ~}~]  [~A]  — ~A~@[  (unavailable: ~A)~]"
                    name
+                   (second-climacs-command:command-aliases command)
                    (command-key-labels command inventory)
                    (help-command-modes-text command)
                    (second-climacs-command:command-summary command)
@@ -488,15 +496,20 @@
   (let ((inventory (binding-inventory view)))
     (loop :for name :in (second-climacs-command:command-all-names)
           :for command = (find-command name)
+          :for reason = (and command
+                             (second-climacs-command:command-availability-reason
+                              command view))
           :when (apropos-matches-command-p command pattern)
             :collect
             (result-row
-             (format nil "~A~@[  ~{~A~^, ~}~]  — ~A~@[  [~A]~]"
+             (format nil "~A~@[ (aliases: ~{~A~^, ~})~]~@[  ~{~A~^, ~}~]  — ~A~@[  [~A]~]~@[  (unavailable: ~A)~]"
                      name
+                     (second-climacs-command:command-aliases command)
                      (command-key-labels command inventory)
                      (second-climacs-command:command-summary command)
                      (unless (second-climacs-command:command-interactive-p command)
-                       "key-only"))
+                       "key-only")
+                     reason)
              (list :command name)))))
 
 (defun show-apropos-help (frame pattern)
@@ -546,7 +559,7 @@
 
 (register-command "describe-command" #'describe-command-command
                   '((:label "Describe command: "
-                     :completion :command
+                     :completion :any-command
                      :validate help-validate-command-name))
                   :category :help
                   :mutation-policy :none
@@ -561,7 +574,7 @@
 
 (register-command "where-is" #'where-is-command
                   '((:label "Where is command: "
-                     :completion :command
+                     :completion :any-command
                      :validate help-validate-command-name))
                   :category :help
                   :mutation-policy :none
@@ -587,3 +600,36 @@
                   :mutation-policy :none
                   :summary "Search commands by name and documentation"
                   :documentation "Prompt for a case-insensitive text pattern and show matching commands by name, alias, summary and documentation.")
+
+;;; Interactive overlay example
+
+(defparameter *quick-help-text*
+  (format nil "~{~A~^~%~}"
+          '("C-x C-f  open a file"
+            "C-x C-s  save the current buffer"
+            "C-x C-w  save the buffer under another name"
+            "C-x C-c  quit the frontend UI and keep buffers for resume"
+            "M-x      read a command name with completion"
+            "C-g      cancel a prompt, prefix or active region"
+            "C-v/M-v  scroll the editor viewport by a page"
+            "M-+/-/=  manage multiple editing cursors"
+            "C-s/C-r  incremental literal search"
+            ""
+            "The quick help itself is an overlay popup: it does not select a"
+            "buffer or change the underlying window viewport, cached rows or"
+            "point. Up/Down or j/k scroll one line; PgUp/PgDn or C-v/M-v"
+            "scroll a page; Home/End jump to the ends; q, Escape or Return"
+            "dismiss. Any other key dismisses the popup and continues normal"
+            "editing in the same event.")))
+
+(defun show-quick-help-command (frame)
+  "Show a short scrollable typeout popup anchored at point."
+  (show-typeout frame "Quick Help" *quick-help-text*
+                :anchor :point :placement :auto :max-height 8)
+  :redraw)
+
+(register-command "show-quick-help" #'show-quick-help-command nil
+                  :category :help
+                  :mutation-policy :none
+                  :summary "Show a scrollable quick help popup"
+                  :documentation "Display a short keyboard and overlay help popup anchored at point. Up/Down or j/k scroll, PgUp/PgDn page, Home/End jump, and q/Esc/Return dismiss; other keys dismiss and continue normal editing. The underlying buffer, point, viewport, mode line and cached rows stay unchanged while the popup is visible.")

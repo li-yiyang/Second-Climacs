@@ -70,7 +70,8 @@
                        (command-candidates frame input cursor (eq kind :any-command)))
                       ((or (functionp kind) (and (symbolp kind) (fboundp kind)))
                        (funcall kind input cursor))
-                      (t (prompt-completions kind input cursor)))))
+                      (t (prompt-completions kind input cursor
+                                             (prompt-state-base-directory state))))))
     (loop for item in items collect
           (if (candidate-p item) item
               (make-candidate :text item :label item :id item :end cursor
@@ -84,9 +85,25 @@
 
 (defun move-menu-selection (menu delta)
   (setf (completion-menu-index menu)
-        (mod (+ (completion-menu-index menu) delta) (length (completion-menu-candidates menu)))
+        (mod (+ (completion-menu-index menu) delta)
+             (length (completion-menu-candidates menu)))
         (completion-menu-selected menu) t)
   :redraw)
+
+(defun prompt-select-candidate (frame state delta)
+  "Select the next/previous minibuffer completion candidate by DELTA."
+  (let ((menu (frame-completion-menu frame)))
+    (when menu
+      (return-from prompt-select-candidate (move-menu-selection menu delta)))
+    (let ((candidates (prompt-candidates frame state)))
+      (when (null candidates)
+        (return-from prompt-select-candidate :redraw))
+      (setf menu (make-completion-menu
+                  :candidates candidates :selected t
+                  :index (if (plusp delta) 0 (1- (length candidates)))
+                  :viewport (saved-viewport-request (current-window frame))))
+      (setf (frame-completion-menu frame) menu))
+    :redraw))
 
 (defun selected-candidate (menu)
   (nth (completion-menu-index menu) (completion-menu-candidates menu)))
@@ -111,9 +128,10 @@
                (prompt-apply-candidate frame state
                                        (make-candidate :text (subseq prefix 0 n) :start start :end end))
                (dolist (item items) (setf (candidate-end item) (+ start n))))
-             (setf (frame-completion-menu frame)
-                   (make-completion-menu :candidates items :selected nil
-                                         :viewport (saved-viewport-request (current-window frame))))))))
+             (let ((menu (make-completion-menu
+                          :candidates items :selected nil :offset 0
+                          :viewport (saved-viewport-request (current-window frame)))))
+               (setf (frame-completion-menu frame) menu))))))
   :redraw)
 
 (defun submit-prompt (frame state)
@@ -134,7 +152,10 @@
           ((and menu (equal key '(:meta #\?))) (completion-help frame state))
           ((eq key :return) (submit-prompt frame state))
           ((eq key :tab) (complete-prompt frame state))
-          ((and menu (member key '(:up :down))) (move-menu-selection menu (if (eq key :up) -1 1)))
+          ((member key '(:up :down (:control #\p) (:control #\n)) :test #'equal)
+           (prompt-select-candidate
+            frame state
+            (if (member key '(:up (:control #\p)) :test #'equal) -1 1)))
           ((equal key '(:meta #\p)) (prompt-history-step frame state 1))
           ((equal key '(:meta #\n)) (prompt-history-step frame state -1))
           (t (prompt-edit-key frame state key)))))

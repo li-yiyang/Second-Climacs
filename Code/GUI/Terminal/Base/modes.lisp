@@ -36,15 +36,57 @@ partial activation. Maps contain only local bindings, without a parent."
                (when (minor-mode-deactivate mode) (funcall (minor-mode-deactivate mode) view))
                (error condition)))
            (setf (view-minor-modes view)
-                 (sort (cons name (copy-list active)) #'minor-precedes-p)))
+                 (sort (cons name (copy-list active)) #'minor-precedes-p))
+           (dismiss-view-completion view))
           ((and (not enabled) on)
            (when (minor-mode-deactivate mode) (funcall (minor-mode-deactivate mode) view))
-           (setf (view-minor-modes view) (remove name active))))
+           (setf (view-minor-modes view) (remove name active))
+           (dismiss-view-completion view)))
     view))
+
+(defun minor-mode-active-p (view name)
+  "Return true when minor mode NAME is active in VIEW."
+  (and (member name (view-minor-modes view)) t))
+
+(defun minor-mode-target-enabled-p (view name argument)
+  "Resolve ARGUMENT for minor mode NAME in VIEW.
+NIL toggles the current state, a positive integer enables, zero disables,
+and :ENABLE or :DISABLE select an explicit state."
+  (cond ((null argument) (not (minor-mode-active-p view name)))
+        ((eq argument :enable) t)
+        ((eq argument :disable) nil)
+        ((integerp argument) (plusp argument))
+        (t (error "Minor mode argument must be NIL, an integer, :ENABLE or :DISABLE, got ~S."
+                  argument))))
+
+(defun register-mode-command (name function &key modes prompts category
+                              (mutation-policy :buffer) summary documentation
+                              table key bindings aliases)
+  "Register NAME with REGISTER-COMMAND and optional mode-local keymaps.
+MODES restricts availability to the given mode keywords.  TABLE and KEY bind
+one key sequence in a mode table; BINDINGS is a list of
+(TABLE KEY &optional ARGUMENTS) lists for additional local bindings.
+ALIASES are passed to REGISTER-COMMAND.  Return NAME."
+  (register-command name function prompts
+                    :modes modes
+                    :aliases aliases
+                    :category (or category :editing)
+                    :mutation-policy mutation-policy
+                    :summary summary
+                    :documentation documentation)
+  (when (and table key)
+    (bind-key table key name))
+  (dolist (binding bindings)
+    (destructuring-bind (binding-table binding-key &optional arguments) binding
+      (if arguments
+          (apply #'bind-key binding-table binding-key name arguments)
+          (bind-key binding-table binding-key name))))
+  name)
 
 (defun transition-major-mode (view class defaults)
   "Keep document and cursor identity, and undo a failed analyzer or mode change."
   (when (eq (class-of view) (find-class class)) (return-from transition-major-mode view))
+  (dismiss-view-completion view)
   (let* ((buffer (view-buffer view)) (old-class (class-of view))
          (analyzer (core:analyzer view)) (old-buffer-analyzer (core:buffer-analyzer buffer))
          (active (view-minor-modes view)))

@@ -6,11 +6,11 @@
   ((%decorations :initarg :decorations :initform nil)
    (%minor-modes :initform nil :accessor view-minor-modes)
    (%command-table :initform nil :accessor %view-command-table)
-   (%filepath :initform nil :accessor view-filepath)
    ;; Content fingerprint of the file at load/save; NIL means the file was absent.
    (%disk-version :initform nil :accessor view-disk-version)
    (%buffer-name :initform nil :accessor view-buffer-name)
    (%clean-time :initform 0 :accessor view-clean-time)
+   (%fill-column :initform 72 :accessor view-fill-column)
    (%saved-viewport :initform nil :accessor view-saved-viewport)))
 
 (defclass result-view (terminal-view)
@@ -22,13 +22,38 @@
 
 (defmethod core:view-name ((view result-view)) "Results · read-only")
 
+(defun view-buffer (view)
+  (c:buffer (edit:point (core:site view))))
+
+(defun view-filepath (view)
+  "Return VIEW's buffer file pathname; the buffer is the single authority."
+  (core:buffer-filepath (view-buffer view)))
+
+(defun (setf view-filepath) (value view)
+  (setf (core:buffer-filepath (view-buffer view)) value))
+
+(defun default-file-directory ()
+  "Return the fallback directory for relative paths without a file buffer."
+  (uiop:ensure-directory-pathname *default-pathname-defaults*))
+
+(defun view-file-directory (view)
+  "Return the directory of VIEW's file, or the default directory without one."
+  (let ((pathname (view-filepath view)))
+    (if (null pathname)
+        (default-file-directory)
+        (let* ((pathname (etypecase pathname
+                           (pathname pathname)
+                           (string (pathname pathname))))
+               (absolute (if (uiop:absolute-pathname-p pathname)
+                             pathname
+                             (merge-pathnames pathname (default-file-directory)))))
+          (uiop:ensure-directory-pathname
+           (uiop:pathname-directory-pathname absolute))))))
+
 (defun view-display-name (view)
   (if (view-filepath view)
       (file-namestring (view-filepath view))
       (or (view-buffer-name view) "<unnamed>")))
-
-(defun view-buffer (view)
-  (c:buffer (edit:point (core:site view))))
 
 (defun view-modified-p (view)
   "A mode switch or cursor motion is not an edit. Each buffer has one view."
@@ -77,18 +102,20 @@
   nil)
 
 (defclass frame (core:application)
-  ((%terminal   :initarg :terminal :reader frame-terminal)
+  ((%terminal   :initarg :terminal :accessor frame-terminal)
+   (%suspended-view :initform nil :accessor frame-suspended-view)
    (%window     :reader current-window)
    (%prefix-keys :initform nil :accessor frame-prefix-keys)
    (%prefix     :initform () :type (or null hash-table) :accessor frame-prefix)
    (%prompt     :initform nil :type (or null string))
    (%lisp-report :initform nil :accessor frame-lisp-report)
    (%navigation :initform nil :accessor frame-navigation)
-   (%project :initform nil :accessor frame-project)
    (%prompt-history :initform (make-hash-table :test #'equal) :reader frame-prompt-history)
    (%completion-menu :initform nil :accessor frame-completion-menu)
    (%prompt-state :initform nil :accessor frame-prompt-state)
    (%prompt-cursor :initform nil :type (or null (integer 0 *)) :accessor frame-prompt-cursor)
+   (%overlay :initform nil :accessor frame-overlay)
+   (%overlay-layout :initform nil :accessor frame-overlay-layout)
    (%key-handler :initform nil :type (or null function) :accessor frame-key-handler)
    (%message    :initform "C-x C-c to exit" :type string :accessor frame-message)))
 
@@ -99,6 +126,8 @@
   (setf (frame-completion-menu frame) nil
         (frame-prompt-state frame) nil
         (frame-prompt-cursor frame) nil
+        (frame-overlay frame) nil
+        (frame-overlay-layout frame) nil
         (slot-value frame '%prompt) value))
 
 (defun set-rendered-prompt (frame text cursor)

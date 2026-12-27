@@ -9,7 +9,15 @@
 ;;; slot holding a reference to a Cluffer buffer object.
 
 (defclass buffer ()
-  ())
+  ;; The visited file belongs to the buffer, not to a frontend view.
+  ((%filepath :initform nil :accessor buffer-filepath)))
+
+(defun buffer-file-pathname (buffer)
+  "Return BUFFER's visited file pathname, or NIL when it has none."
+  (buffer-filepath buffer))
+
+(defun (setf buffer-file-pathname) (value buffer)
+  (setf (buffer-filepath buffer) value))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;;
