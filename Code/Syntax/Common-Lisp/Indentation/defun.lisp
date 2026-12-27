@@ -18,13 +18,13 @@
                 (wad-represents-symbol-p
                  (first (ip:children current-wad))
                  'declare))
-       (maybe-assign-indentation 3 2)
+       (maybe-assign-indentation 2 2)
        (compute-declare-indentation current-wad client)
        (next)
        (go declaration-or-documentation-or-form))
    documentation-or-form
      (when (stringp (cst:raw current-wad))
-       (maybe-assign-indentation 3 2)
+       (maybe-assign-indentation 2 2)
        (next))
    form
      (maybe-assign-indentation 2 2)
