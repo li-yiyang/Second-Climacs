@@ -2,6 +2,10 @@
 
 (in-package #:second-climacs-term-base)
 
+#+sbcl
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-introspect))
+
 ;;; Command helpers
 
 (defun lisp-call-in-view-package (frame function)
@@ -119,7 +123,13 @@ No Lisp reader or evaluator runs on user input."
           (when (and function (fboundp function))
             (funcall function symbol))))
     (error () nil))
-  #-sbcl
+  #+miser
+  (handler-case
+      (multiple-value-bind (lambda-list known)
+          (miser-ext:function-lambda-list symbol)
+        (when known lambda-list))
+    (error () nil))
+  #-(or sbcl miser)
   (progn symbol nil))
 
 (defun lisp-symbol-arglist (symbol)
@@ -147,6 +157,165 @@ No Lisp reader or evaluator runs on user input."
   (lisp-symbol-documentation-for-kinds
    symbol
    '(function variable type structure compiler-macro method-combination)))
+
+;;; Definition and cross-reference introspection
+
+(defun line-column-in-prefix (prefix)
+  (let ((line 0) (column 0))
+    (loop :for character :across prefix
+          :do (if (char= character #\Newline)
+                  (progn (incf line) (setf column 0))
+                  (incf column)))
+    (cons line column)))
+
+(defun character-offset-line-column (content offset)
+  (let ((position (max 0 (min (or offset 0) (length content)))))
+    ;; Source records may point at whitespace before a form.
+    (loop :while (and (< position (length content))
+                      (member (char content position)
+                              '(#\Space #\Tab #\Newline #\Return)))
+          :do (incf position))
+    (line-column-in-prefix (subseq content 0 position))))
+
+#+miser
+(defun offset-line-column (content offset byte-offset-p)
+  (if byte-offset-p
+      (handler-case
+          (let* ((octets (miser-ext:string-to-octets content))
+                 (limit (max 0 (min (or offset 0) (length octets))))
+                 (char-offset (length (miser-ext:octets-to-string octets :end limit))))
+            (character-offset-line-column content char-offset))
+        (error () (cons 0 0)))
+      (character-offset-line-column content offset)))
+
+#-miser
+(defun offset-line-column (content offset byte-offset-p)
+  (declare (ignore byte-offset-p))
+  (character-offset-line-column content offset))
+
+(defun definition-source-location (source offset &key (byte-offset-p nil))
+  "Return a LOCATION for SOURCE at 0-based OFFSET, or NIL when unavailable."
+  (handler-case
+      (when (and source (or (stringp source) (pathnamep source)))
+        (let* ((pathname (pathname source))
+               (true (or (safe-probe-file pathname)
+                         (safe-probe-file
+                          (merge-pathnames pathname *default-pathname-defaults*)))))
+          (when (and true (not (directory-pathname-p true)))
+            (let* ((content (read-file-string true))
+                   (position (offset-line-column content offset byte-offset-p)))
+              (make-location :path true
+                             :position position
+                             :fingerprint (content-fingerprint content))))))
+    (error () nil)))
+
+(defun same-source-location-p (left right)
+  (and (equal (location-path left) (location-path right))
+       (equal (location-position left) (location-position right))))
+
+#+sbcl
+(defun sbcl-definition-source-location (source)
+  (handler-case
+      (let ((pathname (sb-introspect:definition-source-pathname source))
+            (offset (sb-introspect:definition-source-character-offset source)))
+        (when pathname
+          (definition-source-location pathname (or offset 0))))
+    (error () nil)))
+
+#+sbcl
+(defun implementation-definition-locations (symbol)
+  (let ((locations '()))
+    (dolist (kind '(:variable :constant :type :macro :function :generic-function
+                    :setf-expander :structure :condition :class))
+      (ignore-errors
+        (dolist (source (sb-introspect:find-definition-sources-by-name symbol kind))
+          (let ((location (sbcl-definition-source-location source)))
+            (when location
+              (pushnew location locations :test #'same-source-location-p))))))
+    (nreverse locations)))
+
+#+sbcl
+(defun implementation-xref (type symbol)
+  (let ((function (ecase type
+                    (:calls 'sb-introspect:who-calls)
+                    (:sets 'sb-introspect:who-sets)
+                    (:references 'sb-introspect:who-references))))
+    (if (fboundp function)
+        (mapcar (lambda (entry)
+                  (cons (car entry) (sbcl-definition-source-location (cdr entry))))
+                (funcall function symbol))
+        :not-implemented)))
+
+#+miser
+(defun miser-definition-location (source offset)
+  (definition-source-location source offset :byte-offset-p t))
+
+#+miser
+(defun implementation-definition-locations (symbol)
+  (let ((locations '()))
+    (flet ((add (object kind)
+             (ignore-errors
+               (multiple-value-bind (source offset)
+                   (if kind
+                       (miser-ext:definition-source object kind)
+                       (miser-ext:definition-source object))
+                 (let ((location (and source (miser-definition-location source offset))))
+                   (when location
+                     (pushnew location locations :test #'same-source-location-p)))))))
+      (add symbol nil)
+      (dolist (kind '(:function :macro :generic-function :variable :constant
+                      :class :structure :condition :type :setf-expander))
+        (add symbol kind))
+      (let ((class (ignore-errors (find-class symbol nil))))
+        (when class (add class nil))))
+    (nreverse locations)))
+
+#+miser
+(defun miser-xref-function (name)
+  (let ((symbol (find-symbol name "MISER-EXT")))
+    (and symbol (fboundp symbol) (symbol-function symbol))))
+
+#+miser
+(defun implementation-xref (type symbol)
+  (let ((function (ecase type
+                    (:calls (miser-xref-function "WHO-CALLS"))
+                    (:sets (miser-xref-function "WHO-SETS"))
+                    (:references (miser-xref-function "WHO-REFERENCES")))))
+    (if function
+        (mapcar (lambda (name)
+                  (cons name
+                        (ignore-errors
+                          (multiple-value-bind (source offset)
+                              (miser-ext:definition-source name)
+                            (and source (miser-definition-location source offset))))))
+                (funcall function symbol))
+        :not-implemented)))
+
+#-(or sbcl miser)
+(defun implementation-definition-locations (symbol)
+  (declare (ignore symbol))
+  :not-implemented)
+
+#-(or sbcl miser)
+(defun implementation-xref (type symbol)
+  (declare (ignore type symbol))
+  :not-implemented)
+
+(defun source-entry-text (name location)
+  (if location
+      (let ((position (or (location-position location) (cons 0 0))))
+        (format nil "~S  ~A:~D:~D"
+                name (namestring (location-path location))
+                (1+ (car position)) (1+ (cdr position))))
+      (format nil "~S  (no source location)" name)))
+
+(defun show-source-entries (frame title entries)
+  (show-results
+   frame title
+   (mapcar (lambda (entry)
+             (result-row (source-entry-text (car entry) (cdr entry)) (cdr entry)))
+           entries)
+   :visit #'visit-location))
 
 ;;; Evaluation, expansion and introspection
 
@@ -233,6 +402,53 @@ No Lisp reader or evaluator runs on user input."
                          :prefix "Documentation:"))))
     (error (condition)
       (report-evaluation-error frame "Describe function" condition))))
+
+(defun com-find-definition (frame &optional designator)
+  "Go to the definition of DESIGNATOR or the symbol at point."
+  (handler-case
+      (lisp-call-in-view-package
+       frame
+       (lambda ()
+         (let* ((symbol (lisp-resolve-symbol frame designator))
+                (locations (implementation-definition-locations symbol)))
+           (cond ((eq locations :not-implemented)
+                  (error "Finding definitions is not supported on ~A"
+                         (lisp-implementation-type)))
+                 ((null locations)
+                  (error "No definition found for ~S" symbol))
+                 ((null (rest locations))
+                  (visit-location frame (first locations)))
+                 (t
+                  (show-source-entries
+                   frame (format nil "Definitions: ~A" symbol)
+                   (mapcar (lambda (location) (cons symbol location)) locations)))))))
+    (error (condition)
+      (report-evaluation-error frame "Find definition" condition))))
+
+(defun com-xref (frame type name designator)
+  (handler-case
+      (lisp-call-in-view-package
+       frame
+       (lambda ()
+         (let* ((symbol (lisp-resolve-symbol frame designator))
+                (entries (implementation-xref type symbol)))
+           (if (eq entries :not-implemented)
+               (error "~A is not available on ~A" name (lisp-implementation-type))
+               (show-source-entries frame (format nil "~A: ~A" name symbol) entries)))))
+    (error (condition)
+      (report-evaluation-error frame name condition))))
+
+(defun com-who-sets (frame &optional designator)
+  "Show locations where DESIGNATOR or the symbol at point is set."
+  (com-xref frame :sets "WHO-SETS" designator))
+
+(defun com-who-references (frame &optional designator)
+  "Show locations where DESIGNATOR or the symbol at point is referenced."
+  (com-xref frame :references "WHO-REFERENCES" designator))
+
+(defun com-who-calls (frame &optional designator)
+  "Show functions and macro expanders that call DESIGNATOR or the symbol at point."
+  (com-xref frame :calls "WHO-CALLS" designator))
 
 (defun com-macroexpand-1 (frame)
   "Show one macroexpansion step for the expression at point."
@@ -344,6 +560,35 @@ No Lisp reader or evaluator runs on user input."
                   :summary "Show Lisp documentation for a function"
                   :documentation "Resolve the symbol at point with FIND-SYMBOL and show its Common Lisp function documentation without evaluating source text. Example: place point on CAR and press C-h f")
 
+(register-command "find-definition" #'com-find-definition nil
+                  :aliases '("go-to-definition")
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Go to the definition of the symbol at point"
+                  :documentation "Resolve the symbol at point with FIND-SYMBOL and visit its definition using implementation-specific source information. Multiple definitions open a result list. Example: place point on a symbol and press C-h d")
+
+(register-command "who-sets" #'com-who-sets nil
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Show where a variable is set"
+                  :documentation "Resolve the symbol at point and list locations where it is assigned using implementation-specific cross-reference data. Example: place point on a variable and press C-h s")
+
+(register-command "who-references" #'com-who-references nil
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Show where a variable is referenced"
+                  :documentation "Resolve the symbol at point and list locations where it is referenced using implementation-specific cross-reference data. Example: place point on a variable and press C-h r")
+
+(register-command "who-calls" #'com-who-calls nil
+                  :category :evaluation
+                  :modes '(:common-lisp)
+                  :mutation-policy :none
+                  :summary "Show callers of a function or macro"
+                  :documentation "Resolve the symbol at point and list functions or macro expanders that call it using implementation-specific cross-reference data. Example: place point on a function name and press C-h c")
+
 (register-command "macroexpand-1" #'com-macroexpand-1 nil
                   :category :evaluation
                   :modes '(:common-lisp)
@@ -414,3 +659,11 @@ No Lisp reader or evaluator runs on user input."
           '((:control #\h) #\v) "describe-variable")
 (bind-key (common-lisp-command-table)
           '((:control #\h) #\f) "describe-function")
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\d) "find-definition")
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\s) "who-sets")
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\r) "who-references")
+(bind-key (common-lisp-command-table)
+          '((:control #\h) #\c) "who-calls")

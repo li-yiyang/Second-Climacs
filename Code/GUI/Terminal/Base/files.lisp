@@ -98,6 +98,10 @@ Absolute and ~/ paths ignore BASE-DIRECTORY."
   #+sbcl (sb-ext:native-namestring pathname)
   #-sbcl (namestring pathname))
 
+;;; Miser has no public lstat/chmod.  On Miser these helpers degrade to NIL;
+;;; WRITE-FILE-STRING relies on MISER-SYS:REPLACE-FILE to preserve an existing
+;;; target's mode/owner and to refuse installing over a new target (so a
+;;; dangling symlink or concurrent file still fails without clobbering it).
 (defun file-mode-bits (pathname)
   #+(and sbcl unix)
   (logand (sb-posix:stat-mode (sb-posix:stat (posix-namestring pathname))) #o777)
@@ -145,7 +149,7 @@ Absolute and ~/ paths ignore BASE-DIRECTORY."
           :finally (error "Cannot allocate a temporary file for ~A" pathname))))
 
 (defun resolve-write-target (pathname)
-  "Return the effective write target and existing permission bits.
+  "Return the effective write target, permission bits, and existence.
 Follow symbolic links so saving through a link preserves the link."
   (let* ((requested (normalize-target-pathname pathname))
          (true (safe-probe-file requested)))
@@ -156,7 +160,7 @@ Follow symbolic links so saving through a link preserves the link."
       (error "Cannot write a directory: ~A" requested))
     (let ((effective (or true requested)))
       (when true (ensure-regular-file true))
-      (values effective (when true (file-mode-bits true))))))
+      (values effective (when true (file-mode-bits true)) (not (null true))))))
 
 ;;; File input and output
 
@@ -237,9 +241,12 @@ EOF if the file grows while it is read."
 (defun write-file-string (string pathname)
   "Write STRING to PATHNAME as UTF-8 without truncating it on failure.
 An existing target keeps its permissions; a symbolic link is followed so
-the link itself remains intact."
+the link itself remains intact.  On Miser the temporary file is created with
+the process umask before atomic replacement (Miser exposes no public chmod),
+and non-regular targets are not rejected because it exposes no public stat."
   (let ((requested (normalize-target-pathname pathname)))
-    (multiple-value-bind (target mode) (resolve-write-target requested)
+    (multiple-value-bind (target mode existing-p) (resolve-write-target requested)
+      #-miser (declare (ignore existing-p))
       (let ((temporary (temporary-pathname-for target))
             (created-p nil))
         (unwind-protect
@@ -250,14 +257,25 @@ the link itself remains intact."
                                        :if-does-not-exist :create
                                        :external-format *file-external-format*)
                  (setf created-p t)
-                 ;; Never expose private buffer contents with wider temporary permissions.
+                 ;; On SBCL never expose private buffer contents with wider temporary permissions.
+                 ;; Miser has no public chmod; its atomic replace preserves the
+                 ;; existing target mode and owner when the target already exists.
                  (when mode (set-file-mode temporary #o600))
                  (write-string string stream)
                  (finish-output stream))
-               (when mode
-                 (set-file-mode temporary mode))
-               (rename-file temporary target)
-               (setf created-p nil)
+               #+miser
+               (progn
+                 (miser-sys:replace-file temporary target
+                                         :if-exists (if existing-p
+                                                        :supersede
+                                                        :error))
+                 (setf created-p nil))
+               #-miser
+               (progn
+                 (when mode
+                   (set-file-mode temporary mode))
+                 (rename-file temporary target)
+                 (setf created-p nil))
                requested)
           ;; Never delete a pre-existing file that made :IF-EXISTS :ERROR fail.
           (when (and created-p temporary)
