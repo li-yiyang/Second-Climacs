@@ -10,7 +10,8 @@
                            buffer)
   ;; Expression queries start from a cursor, not a frontend or its current view.
   ;; The association lives no longer than the buffer itself.
-  ((%analyzer :initform nil :accessor buffer-analyzer)))
+  ((%analyzer :initform nil :accessor buffer-analyzer)
+   (%filepath :initform nil :accessor buffer-file-pathname)))
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;;

@@ -8,16 +8,7 @@
 ;;; A typical situation would be that a subclass of BUFFER contains a
 ;;; slot holding a reference to a Cluffer buffer object.
 
-(defclass buffer ()
-  ;; The visited file belongs to the buffer, not to a frontend view.
-  ((%filepath :initform nil :accessor buffer-filepath)))
-
-(defun buffer-file-pathname (buffer)
-  "Return BUFFER's visited file pathname, or NIL when it has none."
-  (buffer-filepath buffer))
-
-(defun (setf buffer-file-pathname) (value buffer)
-  (setf (buffer-filepath buffer) value))
+(defclass buffer () ())
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 ;;;
@@ -27,3 +18,11 @@
 ;;; character stream STREAM at the position of the cursor.
 
 (defgeneric fill-buffer-from-stream (cursor stream))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;
+;;; Generic function BUFFER-FILE-PATHNAME
+;;;
+;;; Return BUFFER's visisted file pathname, or NIL when it has none.
+
+(defgeneric buffer-file-pathname (buffer))
