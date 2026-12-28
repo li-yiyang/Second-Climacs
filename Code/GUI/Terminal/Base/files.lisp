@@ -284,36 +284,15 @@ and non-regular targets are not rejected because it exposes no public stat."
 (defun buffer-file-contents (buffer)
   "Return BUFFER's exact text as a fresh string, with newlines only between
 source lines.
-Traverse the buffer once through the public UPDATE protocol with a negative
-time so every line is reported in order without per-line line-number lookups."
-  (let* ((line-count (c:line-count buffer))
-         (separator-count (max 0 (1- line-count)))
-         (result (make-string (+ (c:item-count buffer) separator-count)))
-         (position 0)
-         (line-index 0))
-    (labels ((copy-line (line)
-               (let ((items (c:items line)))
-                 (replace result items :start1 position)
-                 (incf position (length items)))
-               (incf line-index)
-               (when (< line-index line-count)
-                 (setf (char result position) #\Newline)
-                 (incf position)))
-             (skip-lines (count)
-               ;; A negative time should report every line through CREATE or
-               ;; MODIFY, but handle SKIP too so the output stays exact.
-               (loop :repeat count
-                     :for line = (c:find-line buffer line-index)
-                     :do (copy-line line))))
-      (c:update buffer -1 #'copy-line #'skip-lines #'copy-line #'copy-line))
-    result))
+The traversal lives in SECOND-CLIMACS-BASE so file saving and undo share it."
+  (core:buffer-contents buffer))
 
 (defun make-buffer-from-file (pathname)
   "Return a new buffer and the text originally read from PATHNAME.
 The buffer retains PATHNAME as its file identity."
   (let ((content (read-file-string pathname))
         (buffer (core:make-empty-standard-buffer)))
-    (setf (core:buffer-filepath buffer) (normalize-target-pathname pathname))
+    (setf (core:buffer-file-pathname buffer) (normalize-target-pathname pathname))
     (when (plusp (length content))
       (edit:insert-items (edit:point buffer) content)
       (c:beginning-of-buffer (edit:point buffer)))
@@ -396,16 +375,6 @@ The buffer retains PATHNAME as its file identity."
                       :key #'view-display-name :test #'string=)
           :return name))
 
-(defun dirty-views (frame)
-  "Return modified terminal views, starting with the current view."
-  (let* ((current (current-view frame))
-         (others (remove current (core:views frame)))
-         (ordered (if current (cons current others) others)))
-    (remove-if-not (lambda (view)
-                     (and (typep view 'terminal-view)
-                          (view-modified-p view)))
-                   ordered)))
-
 ;;; Opening, inserting and saving files
 
 (defun open-file-view (frame pathname)
@@ -417,7 +386,7 @@ The buffer retains PATHNAME as its file identity."
                         (if (safe-probe-file pathname)
                             (make-buffer-from-file pathname)
                             (core:make-empty-standard-buffer))
-                      (setf (core:buffer-filepath buffer) pathname)
+                      (setf (core:buffer-file-pathname buffer) pathname)
                       (let ((new (make-view-for-path buffer pathname)))
                         ;; NIL means absent; an existing empty file has a
                         ;; non-NIL content fingerprint.
@@ -734,67 +703,6 @@ view's file directory or the default directory when it has no file."
 (defun prompt-kill-buffer (frame)
   (prompt-string frame "Kill buffer: "
                  (lambda (input) (kill-buffer frame input)) nil :completion (buffer-name-provider frame)))
-
-;;; Exit confirmation for all modified buffers
-
-(defun save-exit-view (frame view continue)
-  "Save dirty VIEW for exit, then invoke CONTINUE; cancel on failure."
-  (let ((pathname (view-filepath view)))
-    (if pathname
-        (save-view-checked frame view pathname
-                           :confirm-overwrite nil
-                           :on-success continue)
-        (let* ((base (view-file-directory view))
-               (initial (directory-prompt-initial base)))
-          (prompt-string
-           frame "Write file: "
-           (lambda (input)
-             (handler-case
-                 (let ((resolved (resolve-file-pathname input base)))
-                   (if resolved
-                       (save-view-checked frame view resolved
-                                          :confirm-overwrite t :on-success continue)
-                       (progn (setf (frame-message frame) "Exit cancelled") :redraw)))
-               (error (condition)
-                 (setf (frame-message frame) (format nil "Write file: ~A" condition))
-                 :redraw)))
-           initial
-           :completion :path
-           :base-directory base)))))
-
-(defun prompt-exit-dirty (frame views)
-  (let* ((view (first views))
-         (rest (rest views))
-         (name (view-display-name view)))
-    (prompt-choice
-     frame
-     (format nil "Unsaved changes in ~A: (s save, y discard, n cancel) " name)
-     '(#\y #\n #\s)
-     (lambda (choice)
-       (case choice
-         (#\n
-          (setf (frame-message frame) "Exit cancelled")
-          :redraw)
-         (#\y
-          (if rest
-              (prompt-exit-dirty frame rest)
-              :exit))
-         (#\s
-          (save-exit-view frame view
-                          (lambda ()
-                            (if rest
-                                (prompt-exit-dirty frame rest)
-                                :exit))))
-         (t
-          (setf (frame-message frame) "Exit cancelled")
-          :redraw))))))
-
-(defun request-file-exit (frame)
-  "Return :EXIT after every modified buffer is saved or discarded."
-  (let ((dirty (dirty-views frame)))
-    (if (null dirty)
-        :exit
-        (prompt-exit-dirty frame dirty))))
 
 ;;; Registered commands and key bindings
 

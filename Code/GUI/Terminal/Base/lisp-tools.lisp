@@ -2,20 +2,11 @@
 (in-package #:second-climacs-term-base)
 
 (defstruct location view revision path position end fingerprint)
-(defstruct navigation back forward)
 
 (defun view-location (view &optional position end)
   (let ((buffer (view-buffer view)))
     (make-location :view view :revision (c:current-time buffer) :path (view-filepath view)
                    :position (or position (source-position (edit:point buffer))) :end end)))
-
-(defun current-location (frame)
-  (let ((view (current-view frame)))
-    (loop while (typep view 'result-view) do (setf view (result-origin view)))
-    (when (member view (core:views frame)) (view-location view))))
-
-(defun navigation-state (frame)
-  (or (frame-navigation frame) (setf (frame-navigation frame) (make-navigation))))
 
 (defun resolve-location (frame location)
   (let* ((path (location-path location)) (view (location-view location))
@@ -40,26 +31,14 @@
                  (setf (view-filepath new) path (view-disk-version new) fingerprint)
                  new)))))))
 
-(defun visit-location (frame location &optional (record t))
-  (let* ((origin (current-location frame)) (target (resolve-location frame location))
+(defun visit-location (frame location)
+  (let* ((target (resolve-location frame location))
          (position (location-position location)) (buffer (view-buffer target)))
     (unless (and position (< -1 (car position) (c:line-count buffer))
                  (<= 0 (cdr position) (length (buffer-line-text buffer (car position)))))
       (error "Invalid source location"))
-    (when (and origin record)
-      (let ((state (navigation-state frame)))
-        (push origin (navigation-back state)) (setf (navigation-forward state) nil)))
     (switch-to-view frame target)
     (move-primary frame position)
-    :redraw))
-
-(defun history-jump (frame forward)
-  (let* ((state (navigation-state frame)) (here (current-location frame))
-         (target (first (if forward (navigation-forward state) (navigation-back state)))))
-    (unless target (error "No more locations"))
-    (visit-location frame target nil)
-    (if forward (pop (navigation-forward state)) (pop (navigation-back state)))
-    (when here (if forward (push here (navigation-back state)) (push here (navigation-forward state))))
     :redraw))
 
 (defun wad-start (wad)
@@ -120,9 +99,10 @@
 
 (defun lisp-source-view-p (view)
   (or (typep view 'common-lisp-terminal-view)
-      (and (view-filepath view)
-           (member (pathname-type (view-filepath view)) '("lisp" "asd")
-                   :test #'equalp))))
+      (let ((path (view-filepath view)))
+        (and path
+             (subtypep (terminal-view-class-for-pathname path)
+                       'common-lisp-terminal-view)))))
 
 (defun source-package-name (view &optional position)
   (let ((name "COMMON-LISP-USER") (buffer (view-buffer view)))

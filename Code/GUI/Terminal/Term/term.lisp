@@ -13,11 +13,24 @@
    #:style-equal
    #:merge-styles
    #:resolve-style
-   #:style-sgr
-   #:terminal-capabilities
-   #:make-terminal-capabilities
-   #:detect-terminal-capabilities
-   #:terminal-capabilities-color-depth))
+   #:terminal-capabilities)
+  ;; widgets
+  (:export
+   #:*tab-width*
+   #:make-widget-canvas
+   #:canvas-width
+   #:canvas-cursor
+   #:canvas-write-row
+   #:canvas-draw-span
+   #:canvas-finalize-spans
+   #:make-widget-bounds
+   #:widget-bounds-x
+   #:widget-bounds-y
+   #:widget-bounds-width
+   #:widget-bounds-height
+   #:widget
+   #:widget-layout
+   #:widget-draw))
 
 (in-package #:term)
 
@@ -46,6 +59,9 @@ Slot Values:
                        (foreground background bold dim underline inverse)))
   "Immutable semantic text attributes.  NIL means unspecified in a face,
 T enables emphasis and :OFF explicitly clears an inherited attribute.
+The positional %MAKE-STYLE argument order must stay in sync with the slot
+order below and with its call sites in MAKE-STYLE, MERGE-STYLES and
+RESOLVE-STYLE.
 
 Slot Values:
 + FOREGROUND: color keyword or packed #xRRGGBB (default NIL, inherit);
@@ -95,7 +111,15 @@ Slot Values:
        (otherwise (error "Unknown terminal style ~S." style))))))
 
 (defun style-equal (left right)
-  (equalp (normalize-style left) (normalize-style right)))
+  (let ((left (normalize-style left))
+        (right (normalize-style right)))
+    (or (eq left right)
+        (and (eql (style-foreground left) (style-foreground right))
+             (eql (style-background left) (style-background right))
+             (eq (style-bold left) (style-bold right))
+             (eq (style-dim left) (style-dim right))
+             (eq (style-underline left) (style-underline right))
+             (eq (style-inverse left) (style-inverse right))))))
 
 (defun overlay-value (base value preserve-off)
   (cond ((null value) base)
@@ -107,23 +131,24 @@ Slot Values:
 PRESERVE-OFF keeps explicit clears in an intermediate stack of overlays."
   (let ((base    (normalize-style base))
         (overlay (normalize-style overlay)))
-    (make-style
-     :foreground (overlay-value (style-foreground base)
+    ;; Both operands are already canonical, so build the immutable style
+    ;; directly instead of re-validating keyword arguments.
+    (%make-style (overlay-value (style-foreground base)
                                 (style-foreground overlay)
                                 preserve-off)
-     :background (overlay-value (style-background base)
+                 (overlay-value (style-background base)
                                 (style-background overlay)
                                 preserve-off)
-     :bold       (overlay-value (style-bold base)
+                 (overlay-value (style-bold base)
                                 (style-bold overlay)
                                 preserve-off)
-     :dim        (overlay-value (style-dim base)
+                 (overlay-value (style-dim base)
                                 (style-dim overlay)
                                 preserve-off)
-     :underline  (overlay-value (style-underline base)
+                 (overlay-value (style-underline base)
                                 (style-underline overlay)
                                 preserve-off)
-     :inverse    (overlay-value (style-inverse base)
+                 (overlay-value (style-inverse base)
                                 (style-inverse overlay)
                                 preserve-off))))
 
@@ -1138,7 +1163,7 @@ shallow copy of the previous row vector. Never mutate the old spans."
               (setf previous-y y right (+ x (span-width text)))
               (when (> right cols) (error "Display span exceeds screen width."))
               (let ((style (normalize-style style)))
-                (unless (or (eq style current) (equalp style current))
+                (unless (style-equal style current)
                   (write-string (or (gethash style sgr-cache)
                                     (setf (gethash style sgr-cache)
                                           (style-sgr style capabilities)))

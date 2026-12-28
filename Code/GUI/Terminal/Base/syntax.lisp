@@ -44,19 +44,7 @@
   "Put VIEW into Common Lisp mode, preserving its buffer and view metadata."
   (second-climacs-syntax-common-lisp:set-common-lisp-mode view))
 
-(defun set-lisp-mode (view)
-  "Compatibility alias for SET-COMMON-LISP-MODE."
-  (set-common-lisp-mode view))
-
 ;;; Syntax decorations
-
-(defun invalidate-syntax-decorations (view)
-  (setf (syntax-decoration-cache view) nil
-        (syntax-decoration-time view) nil
-        (syntax-decoration-analyzer view) nil
-        (syntax-decoration-line-range view) nil
-        (syntax-decoration-valid-p view) nil)
-  view)
 
 (defun keyword-package-p (package-name)
   (and (stringp package-name) (string= package-name "KEYWORD")))
@@ -295,10 +283,6 @@ and returns NIL without collecting full-buffer decorations."
   (setf (frame-message frame) "Lisp mode")
   :redraw)
 
-(defun com-common-lisp-mode (frame)
-  "Compatibility alias for COM-LISP-MODE."
-  (com-lisp-mode frame))
-
 ;;; Symbol and package completion
 
 (defun symbol-delimiter-p (character)
@@ -337,7 +321,7 @@ and returns NIL without collecting full-buffer decorations."
                        (plusp (length package-part))))))))
 
 (defun view-current-package (view)
-  "Use the last real top-level IN-PACKAGE at or before point, as navigation does."
+  "Use the last real top-level IN-PACKAGE at or before point."
   (let ((name (source-package-name view (source-position (edit:point (view-buffer view))))))
     (or (find-package name) (find-package "COMMON-LISP-USER"))))
 
@@ -521,23 +505,6 @@ The final cursor stays between the inserted delimiters."
   (not (or (typep expression 'incrementalist:comment-wad)
            (typep expression 'incrementalist:ignored-wad)
            (typep expression 'incrementalist:text-wad))))
-
-(defun top-level-expression-containing-point (buffer point)
-  (let ((outermost nil))
-    (text.editing.expression:map-expressions-containing-cursor
-     (lambda (expression)
-       (when (expression-node-p expression)
-         (setf outermost expression)))
-     point :ast
-     :start-relation '<= :end-relation '<)
-    outermost))
-
-(defun expression-source-text (buffer expression)
-  (multiple-value-bind (start-line start-column end-line end-column)
-      (text.editing.expression:range expression)
-    (buffer-range-text buffer
-                       (cons start-line start-column)
-                       (cons end-line end-column))))
 
 (defun read-source-form (source)
   (with-input-from-string (input source)

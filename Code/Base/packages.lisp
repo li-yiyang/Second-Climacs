@@ -4,16 +4,31 @@
 
   (:local-nicknames
    (#:b           #:text.editor-buffer)
+   (#:i           #:text.editor-buffer.implementation)
    (#:edit        #:text.editing)
    (#:edit.search #:text.editing.search))
 
   (:export
    #:buffer
-   #:buffer-filepath
    #:buffer-file-pathname
+   #:buffer-undo-state
+   #:undo-state
+   #:standard-undo-state
+   #:make-buffer-undo-state
+   #:undo-state-record
+   #:undo-state-pop-undo
+   #:undo-state-push-undo
+   #:undo-state-pop-redo
+   #:undo-state-push-redo
+   #:*undo-limit*
+   #:*undo-transaction-active*
+   #:call-with-undo-transaction
+   #:undo-buffer
+   #:redo-buffer
    #:standard-buffer
    #:buffer-analyzer
    #:make-empty-standard-buffer
+   #:buffer-contents
    #:fill-buffer-from-stream
    #:analyzer
    #:update-analyzer-from-buffer
@@ -28,7 +43,6 @@
    #:update-view
    #:hide-view
    #:expose-view
-   #:fundamental-view
    #:update-window-from-view
    #:update-window
    #:application

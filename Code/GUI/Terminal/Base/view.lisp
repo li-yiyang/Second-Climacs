@@ -27,10 +27,10 @@
 
 (defun view-filepath (view)
   "Return VIEW's buffer file pathname; the buffer is the single authority."
-  (core:buffer-filepath (view-buffer view)))
+  (core:buffer-file-pathname (view-buffer view)))
 
 (defun (setf view-filepath) (value view)
-  (setf (core:buffer-filepath (view-buffer view)) value))
+  (setf (core:buffer-file-pathname (view-buffer view)) value))
 
 (defun default-file-directory ()
   "Return the fallback directory for relative paths without a file buffer."
@@ -101,7 +101,10 @@
   ;; The null analyzer forwards to the buffer. Plain text needs no view cache.
   nil)
 
-(defclass frame (core:application)
+;; Body (COLS . HEIGHT) computed once per REDISPLAY for update and composition.
+(defvar *body-size* nil)
+
+(defclass frame (core:application term:widget)
   ((%terminal   :initarg :terminal :accessor frame-terminal)
    (%suspended-view :initform nil :accessor frame-suspended-view)
    (%window     :reader current-window)
@@ -109,7 +112,6 @@
    (%prefix     :initform () :type (or null hash-table) :accessor frame-prefix)
    (%prompt     :initform nil :type (or null string))
    (%lisp-report :initform nil :accessor frame-lisp-report)
-   (%navigation :initform nil :accessor frame-navigation)
    (%prompt-history :initform (make-hash-table :test #'equal) :reader frame-prompt-history)
    (%completion-menu :initform nil :accessor frame-completion-menu)
    (%prompt-state :initform nil :accessor frame-prompt-state)
@@ -117,7 +119,14 @@
    (%overlay :initform nil :accessor frame-overlay)
    (%overlay-layout :initform nil :accessor frame-overlay-layout)
    (%key-handler :initform nil :type (or null function) :accessor frame-key-handler)
-   (%message    :initform "C-x C-c to exit" :type string :accessor frame-message)))
+   (%message    :initform "C-x C-c to exit" :type string :accessor frame-message)
+   ;; Composed child widgets owned by this frame.
+   (%minibuffer :initform nil :accessor frame-minibuffer)
+   (%echo-area  :initform nil :accessor frame-echo-area)
+   (%mode-line  :initform nil :accessor frame-mode-line)
+   ;; Screen cursors staged by the frame layout for anchored overlays.
+   (%layout-point-cursor  :initform nil :accessor frame-layout-point-cursor)
+   (%layout-prompt-cursor :initform nil :accessor frame-layout-prompt-cursor)))
 
 (defun frame-prompt (frame)
   (slot-value frame '%prompt))
@@ -146,7 +155,7 @@ Slot Values:
 + FOLLOW-P: true to follow point, NIL for a manual scroll."
   top left follow-p)
 
-(defclass window ()
+(defclass window (term:widget)
   ((%frame    :initarg :frame :type frame :reader window-frame)
    (%view     :initform nil :reader core:view)
    (%top      :initform (cons 0 0) :type (cons integer integer) :accessor window-top)
@@ -164,7 +173,11 @@ Slot Values:
    (%display-prepared :initform nil :accessor window-display-prepared)
    (%display-decorations :initform nil :accessor window-display-decorations)
    (%display-capabilities :initform nil :accessor window-display-capabilities)
-   (%display-generation :initform nil :accessor window-display-generation)))
+   (%display-generation :initform nil :accessor window-display-generation)
+   ;; Uncommitted rows staged by redisplay for widget layout.
+   (%render-lines :initform nil :accessor window-render-lines)
+   (%render-cursor :initform nil :accessor window-render-cursor)
+   (%render-display-lines :initform nil :accessor window-render-display-lines)))
 
 (defun (setf window-follow-p) (follow-p window)
   ;; An edit requesting follow supersedes any unpresented manual scroll.
@@ -174,6 +187,17 @@ Slot Values:
 
 (defmethod initialize-instance :after ((frame frame) &key)
   (setf (slot-value frame '%window) (make-instance 'window :frame frame)))
+
+(defun ensure-frame-widgets (frame)
+  "Ensure FRAME owns the child widgets composed by its root widget."
+  (let ((window (current-window frame)))
+    (unless (frame-mode-line frame)
+      (setf (frame-mode-line frame) (make-instance 'mode-line :window window)))
+    (unless (frame-minibuffer frame)
+      (setf (frame-minibuffer frame) (make-instance 'minibuffer :frame frame)))
+    (unless (frame-echo-area frame)
+      (setf (frame-echo-area frame) (make-instance 'echo-area :frame frame))))
+  frame)
 
 (defun attach-view (frame window view)
   "Associate an unoccupied WINDOW and VIEW and register VIEW with FRAME."
@@ -223,6 +247,7 @@ Slot Values:
          (view     (make-view-for-path buffer nil)))
     (setf (view-buffer-name view) "<unnamed>")
     (attach-view frame (current-window frame) view)
+    (ensure-frame-widgets frame)
     frame))
 
 (defun current-cursor (frame)

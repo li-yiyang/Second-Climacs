@@ -295,11 +295,8 @@ prompt plists), :DEFAULTS, :ALIASES, :SUMMARY, :DOCUMENTATION, :CATEGORY,
 :NUMERIC-POLICY and :MUTATION-POLICY.  Prompt specifications are validated
 and collected separately from command execution."
   (let ((prompts nil)
-        (prompts-supplied-p nil)
         (defaults nil)
-        (defaults-supplied-p nil)
         (aliases nil)
-        (aliases-supplied-p nil)
         (summary nil)
         (documentation nil)
         (category nil)
@@ -308,22 +305,18 @@ and collected separately from command execution."
         (modes nil)
         (availability nil)
         (visibility nil)
-        (visibility-supplied-p nil)
         (interactive-p nil)
         (interactive-supplied-p nil)
         (numeric-policy nil)
         (mutation-policy nil))
-    (declare (ignore prompts-supplied-p aliases-supplied-p
-                     defaults-supplied-p category-supplied-p
-                     visibility-supplied-p interactive-supplied-p))
     (labels ((set-option (key value)
                (case key
                  ((:prompts :prompt-specs)
-                  (setf prompts value prompts-supplied-p t))
+                  (setf prompts value))
                  (:defaults
-                  (setf defaults value defaults-supplied-p t))
+                  (setf defaults value))
                  (:aliases
-                  (setf aliases value aliases-supplied-p t))
+                  (setf aliases value))
                  (:summary
                   (setf summary value))
                  (:documentation
@@ -337,7 +330,7 @@ and collected separately from command execution."
                  (:availability
                   (setf availability value))
                  (:visibility
-                  (setf visibility value visibility-supplied-p t))
+                  (setf visibility value))
                  ((:interactive :interactive-p)
                   (setf interactive-p value interactive-supplied-p t))
                  ((:numeric-policy :numeric)
@@ -362,8 +355,7 @@ and collected separately from command execution."
         ((keywordp (first options))
          (parse-keyword-options options))
         (t
-         (setf prompts (first options)
-               prompts-supplied-p t)
+         (setf prompts (first options))
          (parse-keyword-options (rest options)))))
     (let* ((canonical-name (validate-command-name name))
            (validated-function (validate-command-function function))

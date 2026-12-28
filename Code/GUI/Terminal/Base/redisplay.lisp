@@ -76,8 +76,7 @@ than the viewport starts at the left edge; the presentation clamps its caret."
          (geometries              (make-hash-table :test #'eql))
          (same-buffer             (and same-source
                                       (eql buffer-time (window-buffer-time window))))
-         (*previous-projections*  (when (fundamental-terminal-view-p view)
-                                    (previous-projections (window-lines window) same-buffer))))
+         (*previous-projections*  (previous-projections (window-lines window) same-buffer)))
     (labels ((project (number)
                (or (gethash number cache)
                    (setf (gethash number cache)
@@ -86,23 +85,18 @@ than the viewport starts at the left edge; the presentation clamps its caret."
                              (project-line view number cols)))))
              (geometry (number line)
                (or (gethash number geometries)
-                   (when (eq (logical-line-kind line) :text)
-                     (let* ((content (logical-line-content line))
-                            (old (and same-source (gethash number old-geometries)))
-                            (layout (if (and old
-                                             (same-line-content-p
-                                              content (cell-layout-content old)))
-                                        old
-                                        (measure-projected-line terminal line))))
-                       (setf (gethash number geometries) layout)))))
+                   (let* ((content (logical-line-content line))
+                          (old (and same-source (gethash number old-geometries)))
+                          (layout (if (and old
+                                           (same-line-content-p
+                                            content (cell-layout-content old)))
+                                      old
+                                      (measure-projected-line terminal line))))
+                     (setf (gethash number geometries) layout))))
              (point-interval ()
-               (multiple-value-bind (column cell-width)
-                   (let ((line (project (car target))))
-                     (if (eq (logical-line-kind line) :image)
-                         (values 0 1)
-                         (cell-layout-focus-interval
-                          (geometry (car target) line) (c:index point))))
-                 (values column cell-width)))
+               (let ((line (project (car target))))
+                 (cell-layout-focus-interval
+                  (geometry (car target) line) (c:index point))))
              (point-column ()
                (multiple-value-bind (column width)
                    (point-interval)
@@ -134,7 +128,6 @@ than the viewport starts at the left edge; the presentation clamps its caret."
                 geometries follow-p)))))
 
 ;; Keep the dimensions used by the core update chain and composition identical.
-(defvar *body-size* nil)
 (defvar *decoration-lines* :all
   "Candidate rows for viewport-bounded decoration providers during redisplay.")
 
@@ -164,14 +157,21 @@ viewport and point are never shrunk or reflowed for an overlay."
         (return-from redisplay nil))
       (when (frame-prompt-state frame)
         (refresh-prompt frame cols))
-      (let ((*body-size* (body-size frame cols rows)))
+      (let* ((*minibuffer-candidate-cache* (cons frame nil))
+             (*body-size* (body-size frame cols rows)))
         (multiple-value-bind (lines cursor top left buffer buffer-time geometries follow-p)
             (core:update-window frame window)
           (let* ((terminal (frame-terminal frame))
                  (view (core:view window))
                  (*decoration-lines* lines)
-                 (decorations (append (editor-decorations view lines)
-                                      (view-decorations view)))
+                 ;; Either provider's list may be empty; only concatenate when
+                 ;; both have spans.  The result is read-only within REDISPLAY
+                 ;; (SNAPSHOT-DECORATIONS copies it), so sharing is safe.
+                 (decorations (let ((editor (editor-decorations view lines))
+                                    (view (view-decorations view)))
+                                (cond ((null editor) view)
+                                      ((null view) editor)
+                                      (t (append editor view)))))
                  (capabilities (term:terminal-capabilities terminal))
                  (generation *style-generation*)
                  (same-styles (and (eq buffer (window-buffer window))

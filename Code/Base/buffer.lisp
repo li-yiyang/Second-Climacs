@@ -6,7 +6,7 @@
 ;;; library.
 ;;;
 ;;; A typical situation would be that a subclass of BUFFER contains a
-;;; slot holding a reference to a Cluffer buffer object.
+;;; slot holding a reference to a text.editor-buffer buffer object.
 
 (defclass buffer () ())
 
@@ -26,3 +26,16 @@
 ;;; Return BUFFER's visisted file pathname, or NIL when it has none.
 
 (defgeneric buffer-file-pathname (buffer))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;
+;;; Generic function BUFFER-UNDO-STATE
+;;;
+;;; Return BUFFER's undo state, or NIL when it has none.  The state is
+;;; owned by the buffer object so it is not retained after the buffer is
+;;; discarded, and so frontends can attach their own history format
+;;; without a global side table.
+
+(defgeneric buffer-undo-state (buffer))
+
+(defgeneric (setf buffer-undo-state) (new-value buffer))

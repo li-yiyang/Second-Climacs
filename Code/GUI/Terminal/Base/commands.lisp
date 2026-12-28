@@ -30,10 +30,6 @@
 
 (defparameter *global-table* (make-command-table))
 
-(defun make-major-mode-command-table ()
-  "Create an empty major-mode table inheriting global bindings."
-  (make-command-table *global-table*))
-
 (defgeneric view-command-table (view)
   (:documentation
    "Return the command table consulted for keys in VIEW.  The default is
@@ -207,8 +203,7 @@ table.  Return COMMAND as supplied."
              (unless (eql before (c:current-time buffer))
                (deactivate-regions frame)))))
     (if (and (undo-recording-operation-p operation)
-             (not *undo-transaction-active*)
-             (not *undo-command-active*))
+             (not core:*undo-transaction-active*))
         (call-with-undo-transaction (c:buffer (current-cursor frame)) #'run)
         (run)))
   (setf (window-follow-p (current-window frame)) t)

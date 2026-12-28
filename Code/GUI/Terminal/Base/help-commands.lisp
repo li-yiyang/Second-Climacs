@@ -323,14 +323,13 @@
     (labels ((add (text &optional target)
                (push (result-row text target) rows))
              (add-detail (command)
-               (let ((name (second-climacs-command:command-name command)))
-                 (add (format nil "  Availability: ~A"
-                              (help-availability-text command view)))
-                 (dolist (line (help-command-core-lines command))
-                   (add (format nil "  ~A" line)))
-                 (add (format nil "  Example: ~A"
-                              (help-example-text command
-                                                 (list (sequence-text keys))))))))
+               (add (format nil "  Availability: ~A"
+                            (help-availability-text command view)))
+               (dolist (line (help-command-core-lines command))
+                 (add (format nil "  ~A" line)))
+               (add (format nil "  Example: ~A"
+                            (help-example-text command
+                                               (list (sequence-text keys)))))))
       (add (format nil "Key sequence: ~A" (sequence-text keys)))
       (add (format nil "Context: ~A~@[ (~{~A~^, ~})~]"
                    (view-major-mode-title view)

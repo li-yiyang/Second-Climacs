@@ -257,10 +257,6 @@ Never change published geometry, source maps or underlying text."
       (flush))
     (nreverse spans)))
 
-(defun compose-row (row decorations capabilities)
-  "Compose source ranges over ROW's cached cells, returning coalesced spans."
-  (compose-prepared-row row (prepare-decorations decorations) capabilities))
-
 (defstruct display-row
   "Capability-resolved styled runs before SGR encoding.
 
@@ -276,11 +272,9 @@ Slot Values:
     (let ((old (car previous)) (display (cdr previous)) (y (physical-line-y row)))
       (when (and (= (physical-line-left row) (physical-line-left old))
                  (= (length (physical-line-source-map row)) (length (physical-line-source-map old)))
-                 (eq (logical-line-kind (physical-line-logical-line row))
-                     (logical-line-kind (physical-line-logical-line old)))
                  (if (physical-line-geometry row)
                      (eq (physical-line-geometry row) (physical-line-geometry old))
-                     ;; Image placeholders include projection height and label.
+                     ;; Rows without geometry compare their text runs directly.
                      (equal (mapcar #'third (physical-line-spans row))
                             (mapcar #'third (physical-line-spans old)))))
         (if (= y (display-row-y display)) display

@@ -12,6 +12,7 @@
     :serial t
     :components
     ((:file "term")
+     (:file "widgets")
      #+(and sbcl unix) (:file "sbcl-impl")
      #+miser           (:file "miser-impl")))
    (:module "base"
